@@ -9,17 +9,17 @@ from typing import Dict, Optional
 from antigravity_bot.config import ALL_TOKENS, BotSettings
 from antigravity_bot.execution.jupiter import JupiterSwapClient, JupiterSwapError
 from antigravity_bot.execution.solana_wallet import SolanaWalletClient
-from antigravity_bot.models import ExecutionResult, RebalanceOrder, SwapQuote
+from antigravity_bot.models import ExecutionResult, RebalanceOrder, SwapQuote, SweepResult
 
 logger = logging.getLogger(__name__)
 
 
 class ExecutionBroker(ABC):
-    """Abstract interface for fetching balances and executing spot swaps."""
+    """Abstract interface for fetching balances, executing swaps, and sweeping USDC profits."""
 
     @abstractmethod
     def get_balances(self, prices_usd: Dict[str, float]) -> Dict[str, float]:
-        """Return current UI balances for USDC, SOL, JUP, RAY, BONK."""
+        """Return current UI balances for all allowlisted tokens."""
 
     @abstractmethod
     def execute_order(
@@ -27,9 +27,13 @@ class ExecutionBroker(ABC):
     ) -> ExecutionResult:
         """Execute a validated RebalanceOrder and return an ExecutionResult."""
 
+    @abstractmethod
+    def sweep_usdc(self, amount_usdc: float, destination: str) -> SweepResult:
+        """Transfer excess free USDC profits strictly to the allowlisted destination address."""
+
 
 class DryRunBroker(ExecutionBroker):
-    """Simulates swaps using live Jupiter Swap v2 quotes without signing or spending funds."""
+    """Simulates swaps & sweeps using live Jupiter quotes without signing or spending funds."""
 
     def __init__(
         self,
@@ -39,9 +43,12 @@ class DryRunBroker(ExecutionBroker):
     ) -> None:
         self._settings = settings
         self._jupiter = jupiter
-        self._balances: Optional[Dict[str, float]] = (
-            dict(initial_balances) if initial_balances is not None else None
-        )
+        if initial_balances is not None:
+            merged = {sym: 0.0 for sym in ALL_TOKENS}
+            merged.update({k: float(v) for k, v in initial_balances.items() if k in ALL_TOKENS})
+            self._balances: Optional[Dict[str, float]] = merged
+        else:
+            self._balances = None
 
     def _ensure_initialized(self, prices_usd: Dict[str, float]) -> Dict[str, float]:
         if self._balances is None:
@@ -49,13 +56,9 @@ class DryRunBroker(ExecutionBroker):
             reserve_sol = self._settings.gas_reserve_sol
             reserve_usd = reserve_sol * sol_price
             usdc_start = max(0.0, self._settings.initial_capital_usd - reserve_usd)
-            self._balances = {
-                "USDC": usdc_start,
-                "SOL": reserve_sol,
-                "JUP": 0.0,
-                "RAY": 0.0,
-                "BONK": 0.0,
-            }
+            self._balances = {sym: 0.0 for sym in ALL_TOKENS}
+            self._balances["USDC"] = usdc_start
+            self._balances["SOL"] = reserve_sol
             logger.info(
                 "Initialized dry-run $%.2f paper wallet: %.4f SOL gas reserve ($%.2f) + $%.2f USDC",
                 self._settings.initial_capital_usd,
@@ -75,7 +78,6 @@ class DryRunBroker(ExecutionBroker):
         in_spec = ALL_TOKENS[order.input_symbol]
         out_spec = ALL_TOKENS[order.output_symbol]
 
-        # Clamp input to current simulated balance (and preserve 0.05 SOL reserve)
         avail_in = balances.get(order.input_symbol, 0.0)
         if order.input_symbol == "SOL":
             avail_in = max(0.0, avail_in - self._settings.gas_reserve_sol)
@@ -151,7 +153,6 @@ class DryRunBroker(ExecutionBroker):
             impact_pct = quote.price_impact_pct
             router = quote.router
         else:
-            # Conservative fallback simulation: 15 bps slippage + platform fee
             in_ui_filled = in_spec.from_raw_amount(actual_in_raw)
             in_usd = in_ui_filled * prices_usd[order.input_symbol]
             net_usd = in_usd * (1.0 - 0.0015)
@@ -160,7 +161,6 @@ class DryRunBroker(ExecutionBroker):
             impact_pct = 0.05
             router = "simulated_mark_fallback"
 
-        # Update paper balances
         balances[order.input_symbol] = max(0.0, balances[order.input_symbol] - in_ui_filled)
         balances[order.output_symbol] = balances.get(order.output_symbol, 0.0) + out_ui_filled
 
@@ -183,9 +183,38 @@ class DryRunBroker(ExecutionBroker):
             signature="DRY_RUN_SIMULATED",
         )
 
+    def sweep_usdc(self, amount_usdc: float, destination: str) -> SweepResult:
+        if not self._settings.profit_sweep_address or destination != self._settings.profit_sweep_address:
+            return SweepResult(
+                executed=False,
+                dry_run=True,
+                amount_usdc=0.0,
+                destination=destination,
+                status="REJECTED_NOT_ALLOWLISTED",
+                error="Destination does not match PROFIT_SWEEP_ADDRESS",
+            )
+        if self._balances is None or self._balances.get("USDC", 0.0) < amount_usdc:
+            return SweepResult(
+                executed=False,
+                dry_run=True,
+                amount_usdc=0.0,
+                destination=destination,
+                status="SKIPPED_INSUFFICIENT_USDC",
+                error="Insufficient free USDC balance for sweep",
+            )
+        self._balances["USDC"] = max(0.0, self._balances["USDC"] - amount_usdc)
+        return SweepResult(
+            executed=True,
+            dry_run=True,
+            amount_usdc=amount_usdc,
+            destination=destination,
+            status="DRY_RUN_SWEPT",
+            signature="DRY_RUN_SWEEP",
+        )
+
 
 class LiveJupiterBroker(ExecutionBroker):
-    """Executes real Solana spot swaps through Jupiter Swap API v2 (/order + /execute)."""
+    """Executes real Solana spot swaps via Jupiter Swap API v2 and allowlisted USDC sweeps."""
 
     def __init__(
         self,
@@ -267,5 +296,31 @@ class LiveJupiterBroker(ExecutionBroker):
                 fee_bps=0,
                 price_impact_pct=0.0,
                 router="jupiter_v2",
+                error=str(exc),
+            )
+
+    def sweep_usdc(self, amount_usdc: float, destination: str) -> SweepResult:
+        try:
+            sig = self._wallet.transfer_usdc_to_allowlisted(
+                destination_wallet=destination,
+                allowlisted_destination=self._settings.profit_sweep_address or "",
+                amount_usdc=amount_usdc,
+            )
+            return SweepResult(
+                executed=True,
+                dry_run=False,
+                amount_usdc=amount_usdc,
+                destination=destination,
+                status="CONFIRMED",
+                signature=sig,
+            )
+        except Exception as exc:
+            logger.error("Live USDC profit sweep failed: %s", exc)
+            return SweepResult(
+                executed=False,
+                dry_run=False,
+                amount_usdc=0.0,
+                destination=destination,
+                status="FAILED",
                 error=str(exc),
             )

@@ -1,4 +1,4 @@
-"""Hard risk rails: 0.05 SOL gas reserve, $40 equity floor kill switch, and VaR/ES."""
+"""Hard risk rails: 0.05 SOL gas reserve, $40 equity floor kill switch, profit sweep, and VaR/ES."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import qtmath as qm
 
-from antigravity_bot.config import ALL_TOKENS, BARS_PER_YEAR_4H, BotSettings, USDC_TOKEN
+from antigravity_bot.config import ALL_TOKENS, BotSettings, USDC_TOKEN
 from antigravity_bot.models import (
     PortfolioSnapshot,
     RebalanceOrder,
@@ -31,10 +31,12 @@ def build_portfolio_snapshot(
     norm_balances: Dict[str, float] = {
         sym: max(0.0, float(balances.get(sym, 0.0))) for sym in ALL_TOKENS
     }
-    norm_prices: Dict[str, float] = {
-        "USDC": 1.0,
-        **{sym: float(prices_usd[sym]) for sym in ALL_TOKENS if sym != "USDC"},
-    }
+    norm_prices: Dict[str, float] = {"USDC": 1.0}
+    for sym in ALL_TOKENS:
+        if sym == "USDC":
+            continue
+        norm_prices[sym] = float(prices_usd.get(sym, 0.0))
+
     values_usd: Dict[str, float] = {
         sym: norm_balances[sym] * norm_prices[sym] for sym in ALL_TOKENS
     }
@@ -78,6 +80,34 @@ class RiskManager:
     def __init__(self, settings: BotSettings) -> None:
         self._settings = settings
 
+    def plan_profit_sweep_usdc(
+        self,
+        snapshot: PortfolioSnapshot,
+        kill_switch_active: bool,
+    ) -> float:
+        """Return safe USDC amount to sweep to the allowlisted cold wallet (0.0 if none)."""
+        s = self._settings
+        if not s.profit_sweep_enabled or not s.profit_sweep_address:
+            return 0.0
+        if kill_switch_active:
+            return 0.0
+        if snapshot.total_equity_usd < s.profit_sweep_threshold_usd:
+            return 0.0
+
+        excess_equity = snapshot.total_equity_usd - s.profit_sweep_retain_usd
+        free_usdc = snapshot.balances.get("USDC", 0.0)
+        sweep_amount = min(excess_equity, free_usdc)
+        if sweep_amount < s.profit_sweep_min_usdc:
+            return 0.0
+
+        # Ensure remaining equity strictly stays above retain floor and equity floor
+        if snapshot.total_equity_usd - sweep_amount < max(
+            s.profit_sweep_retain_usd, s.equity_floor_usd + 1.0
+        ):
+            return 0.0
+
+        return round(sweep_amount, 6)
+
     def evaluate_and_plan_orders(
         self,
         snapshot: PortfolioSnapshot,
@@ -91,7 +121,6 @@ class RiskManager:
         sol_bal = snapshot.balances.get("SOL", 0.0)
         gas_reserve_ok = sol_bal + 1e-9 >= s.gas_reserve_sol
 
-        # Compute drawdown & 4h 95% Parametric VaR / Expected Shortfall via qtmath.risk
         curve = list(equity_history) + [snapshot.total_equity_usd]
         peak_eq = max(curve) if curve else snapshot.total_equity_usd
         drawdown_from_peak = (
@@ -101,7 +130,9 @@ class RiskManager:
         )
 
         port_ann_vol = decision.portfolio_ann_vol if decision else 0.0
-        port_bar_vol = port_ann_vol / math.sqrt(BARS_PER_YEAR_4H) if port_ann_vol > 0 else 0.0
+        port_bar_vol = (
+            port_ann_vol / math.sqrt(s.periods_per_year) if port_ann_vol > 0 else 0.0
+        )
         if port_bar_vol > 0 and snapshot.deployable_equity_usd > 0:
             var_95 = float(
                 qm.risk.parametric_var(
@@ -120,7 +151,6 @@ class RiskManager:
         else:
             var_95, es_95 = 0.0, 0.0
 
-        # 1. Hard $40 equity floor kill switch check
         floor_breached = snapshot.total_equity_usd <= s.equity_floor_usd
         kill_switch_active = kill_switch_already_active or floor_breached
         kill_switch_newly_triggered = floor_breached and not kill_switch_already_active
@@ -141,7 +171,6 @@ class RiskManager:
         approved: List[RebalanceOrder] = []
         rejected: List[Dict[str, Any]] = []
 
-        # 2. If kill switch is active: block all buys; optionally liquidate risky assets to USDC
         if kill_switch_active:
             if s.kill_switch_liquidate_to_usdc:
                 unwind_orders, unwind_rejected = self._plan_liquidation_orders(snapshot)
@@ -160,7 +189,6 @@ class RiskManager:
                 rejected_orders=rejected,
             )
 
-        # 3. Normal rotation rebalance planning
         if decision is None:
             return RiskEvaluation(
                 kill_switch_active=False,
@@ -175,10 +203,11 @@ class RiskManager:
                 rejected_orders=[],
             )
 
-        sells, buys, plan_rejected = self._plan_rotation_orders(snapshot, decision, gas_reserve_ok)
+        sells, buys, plan_rejected = self._plan_rotation_orders(
+            snapshot, decision, gas_reserve_ok
+        )
         rejected.extend(plan_rejected)
 
-        # Final hard invariant pass on every order (SELLs first, then BUYs)
         for order in sells + buys:
             ok, reason = self._validate_order_invariants(order, snapshot)
             if ok:
@@ -209,14 +238,18 @@ class RiskManager:
     def _plan_liquidation_orders(
         self, snapshot: PortfolioSnapshot
     ) -> tuple[List[RebalanceOrder], List[Dict[str, Any]]]:
-        """Unwind all tradeable non-USDC holdings while strictly preserving 0.05 SOL."""
+        """Unwind all non-USDC holdings while strictly preserving 0.05 SOL."""
         orders: List[RebalanceOrder] = []
         rejected: List[Dict[str, Any]] = []
         emergency_min_usd = 1.0
 
-        for sym in self._settings.tradeable_symbols:
+        for sym in ALL_TOKENS:
+            if sym == "USDC":
+                continue
             spec = ALL_TOKENS[sym]
-            price = snapshot.prices_usd[sym]
+            price = snapshot.prices_usd.get(sym, 0.0)
+            if price <= 0:
+                continue
             bal = snapshot.balances.get(sym, 0.0)
             sellable = max(0.0, bal - self._settings.gas_reserve_sol) if sym == "SOL" else bal
             usd_val = sellable * price
@@ -272,10 +305,14 @@ class RiskManager:
 
         expected_usdc_from_sells = 0.0
 
-        # Pass 1: SELLs (positions above target weight or exiting completely)
-        for sym in s.tradeable_symbols:
+        # Pass 1: SELLs (include any held token even if removed from enabled_symbols)
+        for sym in ALL_TOKENS:
+            if sym == "USDC":
+                continue
             spec = ALL_TOKENS[sym]
-            price = snapshot.prices_usd[sym]
+            price = snapshot.prices_usd.get(sym, 0.0)
+            if price <= 0:
+                continue
             current_w = snapshot.deployable_weights.get(sym, 0.0)
             target_w = decision.target_weights.get(sym, 0.0)
             delta_w = target_w - current_w
@@ -283,7 +320,6 @@ class RiskManager:
             if delta_w >= 0:
                 continue
 
-            # Hysteresis: skip minor trim unless fully exiting to 0%
             if target_w > 0.0 and abs(delta_w) < s.rebalance_drift_threshold:
                 continue
 
@@ -324,10 +360,8 @@ class RiskManager:
                     ),
                 )
             )
-            # Conservative 1% slippage haircut when budgeting proceeds for downstream BUYs
             expected_usdc_from_sells += actual_usd * 0.99
 
-        # Block new BUYs if wallet is below the 0.05 SOL gas reserve
         if not gas_reserve_ok:
             rejected.append(
                 {
@@ -341,11 +375,10 @@ class RiskManager:
             )
             return sells, buys, rejected
 
-        # Pass 2: BUYs (positions below target weight)
+        # Pass 2: BUYs
         available_usdc = snapshot.balances.get("USDC", 0.0) + expected_usdc_from_sells
         remaining_usdc = available_usdc
 
-        # Prioritize highest target weight first
         buy_candidates = sorted(
             s.tradeable_symbols,
             key=lambda sym: decision.target_weights.get(sym, 0.0),
@@ -393,7 +426,6 @@ class RiskManager:
     def _validate_order_invariants(
         self, order: RebalanceOrder, snapshot: PortfolioSnapshot
     ) -> tuple[bool, str]:
-        """Final hard guardrail assertion before any order reaches the broker."""
         s = self._settings
         if order.input_raw_amount <= 0 or order.input_ui_amount <= 0:
             return False, "Zero or negative order amount"

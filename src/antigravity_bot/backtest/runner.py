@@ -8,7 +8,7 @@ from typing import Dict, List, Sequence
 import numpy as np
 import qtmath as qm
 
-from antigravity_bot.config import BARS_PER_YEAR_4H, BotSettings
+from antigravity_bot.config import ALL_TOKENS, BotSettings
 from antigravity_bot.models import OHLCVBar
 from antigravity_bot.quant.strategy import RegimeRotationStrategy
 from antigravity_bot.risk.manager import RiskManager, build_portfolio_snapshot
@@ -16,8 +16,10 @@ from antigravity_bot.risk.manager import RiskManager, build_portfolio_snapshot
 
 @dataclass(frozen=True)
 class BacktestResult:
-    """Performance and qtmath risk report for a walk-forward 4h backtest."""
+    """Performance and qtmath risk report for a walk-forward backtest."""
 
+    profile: str
+    symbols: List[str]
     bars_evaluated: int
     initial_equity_usd: float
     final_equity_usd: float
@@ -35,7 +37,6 @@ class BacktestResult:
 
     def to_dict(self) -> Dict[str, object]:
         d = asdict(self)
-        # Keep serialized output concise by summarizing equity_curve endpoints
         d["equity_curve_points"] = len(self.equity_curve)
         del d["equity_curve"]
         return d
@@ -49,19 +50,12 @@ def run_walk_forward_backtest(
     fee_bps: float = 20.0,
     n_strategy_trials: int = 4,
 ) -> BacktestResult:
-    """Simulate the full bot causally over historical 4h bars with no look-ahead.
-
-    At each evaluation step ``t >= warmup_bars``:
-    - Only bars ``0..t`` (inclusive) are visible to ``RegimeRotationStrategy``.
-    - Enforces exact ``0.05 SOL`` gas reserve and ``$40.00`` equity floor kill switch.
-    - Applies ``fee_bps`` one-way cost on simulated spot swaps.
-    - Computes ``qtmath.risk`` Sharpe, Max Drawdown, VaR, ES, and ``deflated_sharpe_ratio``.
-    """
+    """Simulate the full bot causally over historical bars with no look-ahead."""
     symbols = list(settings.tradeable_symbols)
     min_bars = min(len(bars_by_symbol[sym]) for sym in symbols)
     if min_bars <= warmup_bars + 5:
         raise ValueError(
-            f"Need more than {warmup_bars + 5} aligned 4h bars for backtest (got {min_bars})"
+            f"Need more than {warmup_bars + 5} aligned bars for backtest (got {min_bars})"
         )
 
     aligned: Dict[str, List[OHLCVBar]] = {
@@ -71,17 +65,12 @@ def run_walk_forward_backtest(
     strategy = RegimeRotationStrategy(settings)
     risk_mgr = RiskManager(settings)
 
-    # Initialize $50 spot wallet with 0.05 SOL gas reserve + remaining in USDC
     init_prices = {"USDC": 1.0, **{sym: aligned[sym][warmup_bars].close for sym in symbols}}
     reserve_sol = settings.gas_reserve_sol
-    usdc_init = max(0.0, settings.initial_capital_usd - reserve_sol * init_prices["SOL"])
-    balances: Dict[str, float] = {
-        "USDC": usdc_init,
-        "SOL": reserve_sol,
-        "JUP": 0.0,
-        "RAY": 0.0,
-        "BONK": 0.0,
-    }
+    usdc_init = max(0.0, settings.initial_capital_usd - reserve_sol * init_prices.get("SOL", 0.0))
+    balances: Dict[str, float] = {sym: 0.0 for sym in ALL_TOKENS}
+    balances["USDC"] = usdc_init
+    balances["SOL"] = reserve_sol
 
     equity_curve: List[float] = []
     kill_switch_active = False
@@ -99,7 +88,6 @@ def run_walk_forward_backtest(
         )
         equity_curve.append(snapshot.total_equity_usd)
 
-        # Evaluate strategy only on rebalance cadence (and skip if kill switch already latched)
         should_eval = ((t - warmup_bars) % max(1, rebalance_every_n_bars) == 0)
         decision = None
         if should_eval and not kill_switch_active and snapshot.total_equity_usd > settings.equity_floor_usd:
@@ -140,7 +128,9 @@ def run_walk_forward_backtest(
 
     if std_ret > 1e-12:
         sr_bar = float(qm.risk.sharpe_ratio(bar_rets, rf=0.0))
-        ann_sharpe = float(qm.risk.annualize_sharpe(sr_bar, periods_per_year=BARS_PER_YEAR_4H))
+        ann_sharpe = float(
+            qm.risk.annualize_sharpe(sr_bar, periods_per_year=settings.periods_per_year)
+        )
         dsr_prob = float(
             qm.research.deflated_sharpe_ratio(
                 sr=sr_bar,
@@ -158,6 +148,8 @@ def run_walk_forward_backtest(
     total_ret_pct = ((float(eq[-1]) / float(eq[0])) - 1.0) * 100.0 if eq[0] > 0 else 0.0
 
     return BacktestResult(
+        profile=settings.strategy_profile,
+        symbols=symbols,
         bars_evaluated=int(eq.size),
         initial_equity_usd=float(eq[0]),
         final_equity_usd=float(eq[-1]),

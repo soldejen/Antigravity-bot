@@ -33,7 +33,7 @@ class StubMarketData:
         self._data = data
 
     def fetch_universe_4h_bars(
-        self, tokens: Sequence[TokenSpec], limit: int = 360
+        self, tokens: Sequence[TokenSpec], limit: int = 360, interval: str = "4h"
     ) -> Dict[str, List[OHLCVBar]]:
         return {t.symbol: self._data[t.symbol][-limit:] for t in tokens}
 
@@ -107,6 +107,7 @@ def test_engine_cycle_persists_state_and_enforces_kill_switch_across_restarts(
     settings = BotSettings(
         dry_run=True,
         state_db_path=db_file,
+        enabled_symbols="SOL,JUP,RAY,BONK",
         initial_capital_usd=50.0,
         equity_floor_usd=40.0,
         gas_reserve_sol=0.05,

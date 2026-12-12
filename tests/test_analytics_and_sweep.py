@@ -1,0 +1,170 @@
+"""Tests for PnL/trade analytics, profit auto-sweep, WIF/TROLL, and GeckoTerminal OHLCV."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from antigravity_bot.analytics import compute_dashboard_metrics
+from antigravity_bot.config import ALL_TOKENS, BotSettings
+from antigravity_bot.data.ohlcv import MarketDataClient
+from antigravity_bot.execution.broker import DryRunBroker
+from antigravity_bot.execution.jupiter import JupiterSwapClient
+from antigravity_bot.models import (
+    CycleReport,
+    ExecutionResult,
+    RebalanceOrder,
+    RiskEvaluation,
+    SweepResult,
+)
+from antigravity_bot.risk.manager import RiskManager, build_portfolio_snapshot
+from antigravity_bot.storage.state import StateStore
+
+VALID_SOL_DEST = "So11111111111111111111111111111111111111112"
+
+
+def test_geckoterminal_ohlcv_parses_troll_and_drops_forming_bar() -> None:
+    now_s = 1_800_000_000
+    closed_1 = now_s - 8 * 3600
+    closed_2 = now_s - 4 * 3600
+    forming = now_s - 1800  # closes in the future -> must be dropped
+
+    payload = {
+        "data": {
+            "attributes": {
+                "ohlcv_list": [
+                    [forming, 0.021, 0.022, 0.020, 0.0215, 5000.0],
+                    [closed_2, 0.020, 0.021, 0.019, 0.0205, 9000.0],
+                    [closed_1, 0.019, 0.020, 0.018, 0.0200, 8000.0],
+                ]
+            }
+        }
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client = MarketDataClient(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    bars = client.fetch_4h_bars(ALL_TOKENS["TROLL"], limit=2, now_ms=now_s * 1000)
+    assert len(bars) == 2
+    assert bars[0].open_time_ms == closed_1 * 1000
+    assert bars[1].open_time_ms == closed_2 * 1000
+
+
+def test_profit_sweep_planning_and_allowlist_enforcement() -> None:
+    # Reject invalid destination address
+    with pytest.raises(ValueError):
+        BotSettings(
+            dry_run=True,
+            profit_sweep_enabled=True,
+            profit_sweep_address="not-a-valid-solana-pubkey",
+        )
+
+    settings = BotSettings(
+        dry_run=True,
+        profit_sweep_enabled=True,
+        profit_sweep_threshold_usd=100.0,
+        profit_sweep_retain_usd=50.0,
+        profit_sweep_min_usdc=10.0,
+        profit_sweep_address=VALID_SOL_DEST,
+        gas_reserve_sol=0.05,
+    )
+    prices = {"USDC": 1.0, "SOL": 100.0, "JUP": 0.5, "RAY": 1.0, "BONK": 2e-6, "WIF": 0.15, "TROLL": 0.02}
+    # $120 USDC + 0.05 SOL ($5) = $125 equity -> sweep $75 USDC (retain $50)
+    snap = build_portfolio_snapshot(
+        balances={"USDC": 120.0, "SOL": 0.05},
+        prices_usd=prices,
+        gas_reserve_sol=0.05,
+    )
+    rm = RiskManager(settings)
+    amt = rm.plan_profit_sweep_usdc(snap, kill_switch_active=False)
+    assert abs(amt - 75.0) < 1e-6
+    assert rm.plan_profit_sweep_usdc(snap, kill_switch_active=True) == 0.0
+
+    # DryRunBroker sweeps only to allowlisted address
+    jup = JupiterSwapClient(min_request_interval_s=0.0)
+    broker = DryRunBroker(settings, jup, initial_balances={"USDC": 120.0, "SOL": 0.05})
+    bad = broker.sweep_usdc(75.0, "11111111111111111111111111111111")
+    assert bad.executed is False
+    assert bad.status == "REJECTED_NOT_ALLOWLISTED"
+
+    ok = broker.sweep_usdc(75.0, VALID_SOL_DEST)
+    assert ok.executed is True
+    assert abs(broker.get_balances(prices)["USDC"] - 45.0) < 1e-6
+
+
+def test_analytics_computes_fifo_median_gain_loss_win_rate_and_pnl_windows(
+    tmp_path: Path,
+) -> None:
+    db_file = str(tmp_path / "analytics.db")
+    store = StateStore(db_path=db_file)
+    settings = BotSettings(
+        dry_run=True,
+        state_db_path=db_file,
+        enabled_symbols="SOL,JUP,RAY,BONK,WIF,TROLL",
+    )
+    prices = {"USDC": 1.0, "SOL": 100.0, "JUP": 0.5, "RAY": 1.0, "BONK": 2e-6, "WIF": 0.20, "TROLL": 0.02}
+    now = datetime.now(timezone.utc)
+    t1 = (now - timedelta(hours=30)).isoformat()
+    t2 = (now - timedelta(hours=12)).isoformat()
+    t3 = (now - timedelta(minutes=15)).isoformat()
+
+    # Cycle 1: Buy 200 WIF for $40 USDC
+    b1_before = build_portfolio_snapshot({"USDC": 45.0, "SOL": 0.05}, prices, 0.05, t1)
+    b1_after = build_portfolio_snapshot({"USDC": 5.0, "SOL": 0.05, "WIF": 200.0}, prices, 0.05, t1)
+    buy_wif = ExecutionResult(
+        order=RebalanceOrder("BUY", "WIF", "USDC", "WIF", "u", "w", 40.0, 40_000_000, 40.0, "BUY"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=40.0, output_ui_filled=200.0, effective_price_usd=0.20,
+        fee_bps=10, price_impact_pct=0.05, router="metis",
+    )
+    risk_ok = RiskEvaluation(False, False, None, True, 0.05, 0.5, 0.7, 0.0, [], [])
+    store.record_cycle(CycleReport("c1", t1, True, b1_before, b1_after, None, risk_ok, [buy_wif]))
+
+    # Cycle 2: Sell 200 WIF for $50 USDC (+$10 gain, +25%) and Buy 2000 TROLL for $40 USDC
+    b2_before = build_portfolio_snapshot({"USDC": 5.0, "SOL": 0.05, "WIF": 200.0}, {**prices, "WIF": 0.25}, 0.05, t2)
+    b2_after = build_portfolio_snapshot({"USDC": 15.0, "SOL": 0.05, "TROLL": 2000.0}, prices, 0.05, t2)
+    sell_wif = ExecutionResult(
+        order=RebalanceOrder("SELL", "WIF", "WIF", "USDC", "w", "u", 200.0, 200_000_000, 50.0, "EXIT"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=200.0, output_ui_filled=50.0, effective_price_usd=0.25,
+        fee_bps=10, price_impact_pct=0.05, router="metis",
+    )
+    buy_troll = ExecutionResult(
+        order=RebalanceOrder("BUY", "TROLL", "USDC", "TROLL", "u", "t", 40.0, 40_000_000, 40.0, "BUY"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=40.0, output_ui_filled=2000.0, effective_price_usd=0.02,
+        fee_bps=10, price_impact_pct=0.08, router="metis",
+    )
+    store.record_cycle(CycleReport("c2", t2, True, b2_before, b2_after, None, risk_ok, [sell_wif, buy_troll]))
+
+    # Cycle 3: Sell 2000 TROLL for $36 USDC (-$4 loss, -10%) + simulated $5 profit sweep
+    b3_before = build_portfolio_snapshot({"USDC": 15.0, "SOL": 0.05, "TROLL": 2000.0}, {**prices, "TROLL": 0.018}, 0.05, t3)
+    b3_after = build_portfolio_snapshot({"USDC": 46.0, "SOL": 0.05}, prices, 0.05, t3)
+    sell_troll = ExecutionResult(
+        order=RebalanceOrder("SELL", "TROLL", "TROLL", "USDC", "t", "u", 2000.0, 2_000_000_000, 36.0, "EXIT"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=2000.0, output_ui_filled=36.0, effective_price_usd=0.018,
+        fee_bps=10, price_impact_pct=0.08, router="metis",
+    )
+    sweep = SweepResult(True, True, 5.0, VALID_SOL_DEST, "DRY_RUN_SWEPT", "DRY_RUN_SWEEP")
+    store.record_cycle(CycleReport("c3", t3, True, b3_before, b3_after, None, risk_ok, [sell_troll], sweep=sweep))
+
+    metrics = compute_dashboard_metrics(store, settings, fetch_live_prices=False)
+    assert metrics["health"]["status"] == "HEALTHY"
+    assert metrics["portfolio"]["current_equity_usd"] == 51.0
+    assert metrics["portfolio"]["cumulative_swept_usdc"] == 5.0
+    assert metrics["portfolio"]["total_wealth_usd"] == 56.0  # +$6 total profit ($10 - $4)
+    assert metrics["pnl"]["all_time"]["pnl_usd"] == 6.0
+
+    ts = metrics["trade_stats"]
+    assert ts["closed_round_trips"] == 2
+    assert ts["win_rate_pct"] == 50.0
+    assert ts["median_gain_usd"] == 10.0
+    assert ts["median_gain_pct"] == 25.0
+    assert ts["median_loss_usd"] == -4.0
+    assert ts["median_loss_pct"] == -10.0
+    assert ts["profit_factor"] == 2.5

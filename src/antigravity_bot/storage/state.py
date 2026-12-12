@@ -1,4 +1,4 @@
-"""SQLite persistent ledger with optional GCS sync for stateless Cloud Run Jobs."""
+"""SQLite persistent ledger with optional GCS sync, sweeps log, and telemetry queries."""
 
 from __future__ import annotations
 
@@ -6,16 +6,17 @@ import json
 import logging
 import os
 import sqlite3
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from antigravity_bot.models import CycleReport, ExecutionResult, utc_now_iso
+from antigravity_bot.models import CycleReport, ExecutionResult, SweepResult, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
 
 class StateStore:
-    """Stores kill-switch latch, dry-run paper balances, equity history, and trade audit log."""
+    """Stores kill-switch latch, dry-run paper balances, cycles, trades, and profit sweeps."""
 
     def __init__(
         self,
@@ -61,7 +62,8 @@ class StateStore:
                     es_95_usd REAL NOT NULL,
                     regime_summary TEXT NOT NULL,
                     target_weights_json TEXT NOT NULL,
-                    balances_after_json TEXT NOT NULL
+                    balances_after_json TEXT NOT NULL,
+                    signals_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE TABLE IF NOT EXISTS trades (
@@ -84,8 +86,29 @@ class StateStore:
                     reason TEXT NOT NULL,
                     error TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS sweeps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cycle_id TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    dry_run INTEGER NOT NULL,
+                    amount_usdc REAL NOT NULL,
+                    destination TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    signature TEXT,
+                    error TEXT
+                );
                 """
             )
+            # Forward-compatible migration for existing bot_state.db files on GCS
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(cycles)").fetchall()
+            }
+            if "signals_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE cycles ADD COLUMN signals_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     def pull_from_gcs(self) -> bool:
         """Download SQLite state file from GCS if configured and object exists."""
@@ -150,7 +173,6 @@ class StateStore:
             return json.loads(row["value"])
 
     def get_kill_switch_state(self) -> Tuple[bool, Optional[str], Optional[str]]:
-        """Return (active, reason, triggered_at)."""
         data = self._get_meta("kill_switch")
         if not isinstance(data, dict):
             return False, None, None
@@ -187,6 +209,38 @@ class StateStore:
             ).fetchall()
             return [float(r["equity_after_usd"]) for r in rows]
 
+    def get_cycles(self, limit: int = 1000) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cycles ORDER BY timestamp ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_trades(self, limit: int = 1000) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM trades ORDER BY timestamp ASC, id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_sweeps(self, limit: int = 500) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sweeps ORDER BY timestamp ASC, id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_total_swept_usdc(self) -> float:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(amount_usdc), 0.0) AS total FROM sweeps "
+                "WHERE status IN ('CONFIRMED', 'DRY_RUN_SWEPT')"
+            ).fetchone()
+            return float(row["total"]) if row else 0.0
+
     def record_cycle(self, report: CycleReport) -> None:
         if report.risk.kill_switch_newly_triggered:
             self.set_kill_switch(True, report.risk.kill_switch_reason)
@@ -200,6 +254,24 @@ class StateStore:
             else (report.risk.kill_switch_reason or "NO_DECISION")
         )
         target_weights = report.decision.target_weights if report.decision is not None else {}
+        signals_summary: Dict[str, Any] = {}
+        if report.decision is not None:
+            for sym, sig in report.decision.signals.items():
+                signals_summary[sym] = {
+                    "last_close": sig.last_close,
+                    "bull_prob": sig.hmm.bull_prob,
+                    "regime_label": sig.hmm.regime_label,
+                    "ann_vol": sig.garch.annualized_vol,
+                    "vol_ratio": sig.garch.vol_ratio,
+                    "momentum_24h": sig.momentum_24h,
+                    "momentum_72h": sig.momentum_72h,
+                    "macro_ema": sig.macro_ema,
+                    "above_macro_ema": sig.above_macro_ema,
+                    "breakout_signal": sig.breakout_signal,
+                    "composite_score": sig.composite_score,
+                    "eligible": sig.eligible,
+                    "rejection_reason": sig.rejection_reason,
+                }
 
         with self._connect() as conn:
             conn.execute(
@@ -207,8 +279,9 @@ class StateStore:
                 INSERT OR REPLACE INTO cycles (
                     cycle_id, timestamp, dry_run, equity_before_usd, equity_after_usd,
                     reserved_sol, kill_switch_active, drawdown_from_peak, var_95_usd,
-                    es_95_usd, regime_summary, target_weights_json, balances_after_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    es_95_usd, regime_summary, target_weights_json, balances_after_json,
+                    signals_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.cycle_id,
@@ -224,10 +297,13 @@ class StateStore:
                     regime_summary,
                     json.dumps(target_weights),
                     json.dumps(report.portfolio_after.balances),
+                    json.dumps(signals_summary),
                 ),
             )
             for ex in report.executions:
                 self._insert_trade(conn, report.cycle_id, report.timestamp, ex)
+            if report.sweep is not None:
+                self._insert_sweep(conn, report.cycle_id, report.timestamp, report.sweep)
 
     def _insert_trade(
         self,
@@ -265,6 +341,31 @@ class StateStore:
             ),
         )
 
+    def _insert_sweep(
+        self,
+        conn: sqlite3.Connection,
+        cycle_id: str,
+        timestamp: str,
+        sweep: SweepResult,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO sweeps (
+                cycle_id, timestamp, dry_run, amount_usdc, destination, status, signature, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cycle_id,
+                timestamp,
+                int(sweep.dry_run),
+                sweep.amount_usdc,
+                sweep.destination,
+                sweep.status,
+                sweep.signature,
+                sweep.error,
+            ),
+        )
+
     def get_status_summary(self, recent_cycles: int = 5) -> Dict[str, Any]:
         ks_active, ks_reason, ks_ts = self.get_kill_switch_state()
         dry_balances = self.get_dry_run_balances()
@@ -286,5 +387,6 @@ class StateStore:
             },
             "dry_run_balances": dry_balances,
             "total_recorded_trades": trade_count,
+            "total_swept_usdc": self.get_total_swept_usdc(),
             "recent_cycles": cycles,
         }

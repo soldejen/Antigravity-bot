@@ -1,4 +1,4 @@
-"""Command-line interface for Antigravity-bot (run-once, daemon, backtest, status, reset)."""
+"""Command-line interface for Antigravity-bot."""
 
 from __future__ import annotations
 
@@ -8,12 +8,13 @@ import logging
 import signal
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Optional, Sequence
 
+from antigravity_bot.analytics import compute_dashboard_metrics
 from antigravity_bot.backtest.runner import run_walk_forward_backtest
-from antigravity_bot.config import TRADEABLE_TOKENS, BotSettings
+from antigravity_bot.config import BotSettings
+from antigravity_bot.dashboard import serve_dashboard
 from antigravity_bot.data.ohlcv import MarketDataClient
 from antigravity_bot.engine import BotEngine
 from antigravity_bot.logging_utils import configure_logging
@@ -87,7 +88,6 @@ def _cmd_daemon(settings: BotSettings) -> int:
             except Exception:
                 logger.exception("Cycle failed; will retry after sleep interval")
 
-            # Align next wake-up to interval
             stop_event.wait(timeout=settings.cycle_interval_seconds)
     finally:
         server.shutdown()
@@ -102,7 +102,11 @@ def _cmd_backtest(
     rebalance_every: int = 1,
 ) -> int:
     with MarketDataClient(timeout_seconds=settings.http_timeout_seconds) as client:
-        data = client.fetch_universe_4h_bars(tokens=TRADEABLE_TOKENS, limit=bars)
+        data = client.fetch_universe_4h_bars(
+            tokens=settings.tradeable_tokens,
+            limit=bars,
+            interval=settings.bar_interval,
+        )
     result = run_walk_forward_backtest(
         bars_by_symbol=data,
         settings=settings,
@@ -122,6 +126,27 @@ def _cmd_status(settings: BotSettings) -> int:
     )
     store.pull_from_gcs()
     print(json.dumps(store.get_status_summary(), indent=2, default=str))
+    return 0
+
+
+def _cmd_metrics(settings: BotSettings, no_live_prices: bool) -> int:
+    store = StateStore(
+        db_path=settings.state_db_path,
+        gcs_bucket=settings.gcs_state_bucket,
+        gcs_object=settings.gcs_state_object,
+    )
+    store.pull_from_gcs()
+    report = compute_dashboard_metrics(
+        store,
+        settings,
+        fetch_live_prices=not no_live_prices,
+    )
+    print(json.dumps(report, indent=2, default=str))
+    return 0
+
+
+def _cmd_dashboard(settings: BotSettings, port: Optional[int]) -> int:
+    serve_dashboard(settings, port=port)
     return 0
 
 
@@ -152,23 +177,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_once = sub.add_parser("run-once", help="Run a single 4h cycle (Cloud Run Job entrypoint)")
+    p_once = sub.add_parser("run-once", help="Run a single bar cycle (Cloud Run Job entrypoint)")
     p_once.add_argument("--pretty", action="store_true", help="Pretty-print JSON cycle report")
 
-    sub.add_parser("daemon", help="Run continuous 4h loop with /healthz HTTP endpoint")
+    sub.add_parser("daemon", help="Run continuous loop with /healthz HTTP endpoint")
 
-    p_bt = sub.add_parser("backtest", help="Run walk-forward 4h backtest on live market data")
-    p_bt.add_argument("--bars", type=int, default=400, help="Total closed 4h bars to fetch")
+    p_bt = sub.add_parser("backtest", help="Run walk-forward backtest on live market data")
+    p_bt.add_argument("--bars", type=int, default=400, help="Total closed bars to fetch")
     p_bt.add_argument("--warmup", type=int, default=140, help="Initial warmup bars for HMM/GARCH")
     p_bt.add_argument("--fee-bps", type=float, default=20.0, help="Simulated one-way swap fee bps")
     p_bt.add_argument(
         "--rebalance-every",
         type=int,
         default=1,
-        help="Re-evaluate HMM/GARCH every N 4h bars (default: 1 = every 4h bar)",
+        help="Re-evaluate HMM/GARCH every N bars (default: 1)",
     )
 
     sub.add_parser("status", help="Inspect persisted equity, paper balances, and kill switch")
+
+    p_metrics = sub.add_parser("metrics", help="Print 1h/24h/all-time PnL, win rate, and trade stats")
+    p_metrics.add_argument("--no-live-prices", action="store_true", help="Skip live Jupiter price query")
+
+    p_dash = sub.add_parser("dashboard", help="Serve read-only web monitoring & PnL dashboard")
+    p_dash.add_argument("--port", type=int, default=None, help="HTTP listen port (defaults to $PORT or 8080)")
 
     p_reset = sub.add_parser("reset-kill-switch", help="Manually clear a tripped equity kill switch")
     p_reset.add_argument("--confirm", action="store_true", help="Confirm manual kill-switch reset")
@@ -196,6 +227,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if args.command == "status":
         return _cmd_status(settings)
+    if args.command == "metrics":
+        return _cmd_metrics(settings, no_live_prices=args.no_live_prices)
+    if args.command == "dashboard":
+        return _cmd_dashboard(settings, port=args.port)
     if args.command == "reset-kill-switch":
         return _cmd_reset_kill_switch(settings, confirm=args.confirm)
     return 1

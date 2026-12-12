@@ -1,4 +1,12 @@
-"""Long-only HMM + GARCH regime rotation strategy powered by qtmath."""
+"""Long-only HMM + GARCH regime rotation strategy powered by qtmath.
+
+Supports two risk/growth profiles:
+- ``balanced``: Macro 20-day EMA trend filter + conservative GARCH vol targeting
+  to prevent bear-market dead-cat-bounce whipsaws.
+- ``aggressive``: Faster momentum/breakout confirmation + higher volatility target
+  across high-beta Solana tokens (including WIF and TROLL), while preserving
+  causal HMM/GARCH risk sizing and hard equity/gas limits.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +16,7 @@ from typing import Dict, List, Sequence
 import numpy as np
 import qtmath as qm
 
-from antigravity_bot.config import BARS_PER_YEAR_4H, BotSettings
+from antigravity_bot.config import BotSettings
 from antigravity_bot.models import AssetSignal, OHLCVBar, RotationDecision, utc_now_iso
 from antigravity_bot.quant.garch import fit_garch_11
 from antigravity_bot.quant.hmm import fit_and_filter_hmm
@@ -16,24 +24,44 @@ from antigravity_bot.quant.hmm import fit_and_filter_hmm
 logger = logging.getLogger(__name__)
 
 
-class RegimeRotationStrategy:
-    """Long-only spot rotation across SOL, JUP, RAY, BONK with USDC safe harbor.
+def _ema(values: np.ndarray, span: int) -> float:
+    if values.size == 0:
+        return 0.0
+    effective_span = max(2, min(int(span), int(values.size)))
+    alpha = 2.0 / (effective_span + 1.0)
+    ema_val = float(values[0])
+    for v in values[1:]:
+        ema_val = alpha * float(v) + (1.0 - alpha) * ema_val
+    return ema_val
 
-    Pipeline per 4h closed bar:
-    1. Compute log returns via ``qtmath.time_series.log_returns``.
-    2. Fit Gaussian HMM & run causal forward filter (``qtmath.research.hmm_filter``).
-    3. Fit GARCH(1,1) & forecast volatility over the next 24h (``qtmath.time_series.garch_*``).
-    4. Combine HMM regime expectation with 24h/72h momentum confirmation and check
-       volatility-dragged compound growth via ``qtmath.optimization.volatility_drag_growth``.
-    5. Size eligible bull-regime winners using GARCH volatility targeting capped by
-       fractional continuous Kelly (``qtmath.risk.kelly_continuous``).
-    6. Estimate portfolio annualized volatility via Ledoit-Wolf shrinkage covariance
-       (``qtmath.linear_algebra.ledoit_wolf_covariance`` & ``portfolio_volatility``).
-    7. Park unallocated capital (or 100% in bear/high-vol regimes) in USDC.
-    """
+
+class RegimeRotationStrategy:
+    """Long-only spot rotation across allowlisted Solana tokens with USDC safe harbor."""
 
     def __init__(self, settings: BotSettings) -> None:
         self._settings = settings
+
+    def _effective_params(self) -> dict[str, float]:
+        s = self._settings
+        if s.strategy_profile == "aggressive":
+            return {
+                "bull_threshold": min(s.hmm_bull_prob_threshold, 0.52),
+                "target_ann_vol": max(s.target_annual_vol, 1.25),
+                "max_ann_vol": max(s.max_asset_annual_vol, 3.80),
+                "kelly_fraction": max(s.kelly_fraction, 0.55),
+                "macro_ema_bars": min(s.macro_ema_bars, 48),  # ~8d on 4h bars
+                "cost_hurdle_bps": min(s.estimated_roundtrip_cost_bps, 25.0),
+                "allow_breakout_override": 1.0,
+            }
+        return {
+            "bull_threshold": s.hmm_bull_prob_threshold,
+            "target_ann_vol": s.target_annual_vol,
+            "max_ann_vol": s.max_asset_annual_vol,
+            "kelly_fraction": s.kelly_fraction,
+            "macro_ema_bars": s.macro_ema_bars,  # ~20d on 4h bars
+            "cost_hurdle_bps": s.estimated_roundtrip_cost_bps,
+            "allow_breakout_override": 0.0,
+        }
 
     def evaluate(
         self,
@@ -41,23 +69,24 @@ class RegimeRotationStrategy:
         timestamp: str | None = None,
     ) -> RotationDecision:
         ts = timestamp or utc_now_iso()
+        params = self._effective_params()
         signals: Dict[str, AssetSignal] = {}
         returns_by_symbol: Dict[str, np.ndarray] = {}
 
         for symbol in self._settings.tradeable_symbols:
             bars = bars_by_symbol.get(symbol, ())
             if len(bars) < 30:
-                raise ValueError(f"{symbol}: need at least 30 closed 4h bars (got {len(bars)})")
+                raise ValueError(f"{symbol}: need at least 30 closed bars (got {len(bars)})")
 
             closes = np.array([b.close for b in bars], dtype=float)
+            highs = np.array([b.high for b in bars], dtype=float)
             log_ret = qm.time_series.log_returns(closes)
             returns_by_symbol[symbol] = log_ret
-            signals[symbol] = self._score_asset(symbol, closes, log_ret)
+            signals[symbol] = self._score_asset(symbol, closes, highs, log_ret, params)
 
-        # Rank eligible long-only candidates by composite risk-adjusted regime score
         eligible = sorted(
-            [s for s in signals.values() if s.eligible],
-            key=lambda s: s.composite_score,
+            [sig for sig in signals.values() if sig.eligible],
+            key=lambda sig: sig.composite_score,
             reverse=True,
         )
         winners = eligible[: self._settings.max_positions]
@@ -72,23 +101,17 @@ class RegimeRotationStrategy:
             selected_assets: List[str] = []
         else:
             selected_assets = [w.symbol for w in winners]
-            # Weight winners proportionally to score / forecast_vol (inverse-GARCH-vol tilt)
             raw_allocs: Dict[str, float] = {}
+            bull_thresh = params["bull_threshold"]
             for w in winners:
-                # Cap individual asset exposure by min(vol_target_weight, kelly_weight, single_cap)
                 base_cap = min(
                     w.vol_target_weight,
-                    max(0.20, w.kelly_weight),
+                    max(0.25 if self._settings.strategy_profile == "aggressive" else 0.20, w.kelly_weight),
                     self._settings.max_single_asset_weight,
                 )
-                # Scale smoothly by HMM bull conviction (0.55..1.0 -> 0.65..1.0)
-                conviction = 0.65 + 0.35 * min(
+                conviction = 0.70 + 0.30 * min(
                     1.0,
-                    max(
-                        0.0,
-                        (w.hmm.bull_prob - self._settings.hmm_bull_prob_threshold)
-                        / max(1e-6, 1.0 - self._settings.hmm_bull_prob_threshold),
-                    ),
+                    max(0.0, (w.hmm.bull_prob - bull_thresh) / max(1e-6, 1.0 - bull_thresh)),
                 )
                 raw_allocs[w.symbol] = base_cap * conviction
 
@@ -109,9 +132,9 @@ class RegimeRotationStrategy:
             returns_by_symbol, target_weights
         )
 
-        # If portfolio-level annualized vol exceeds target by >35%, de-risk proportionally into USDC
-        if port_ann_vol > self._settings.target_annual_vol * 1.35 and selected_assets:
-            scale = (self._settings.target_annual_vol * 1.15) / port_ann_vol
+        target_port_vol = params["target_ann_vol"]
+        if port_ann_vol > target_port_vol * 1.35 and selected_assets:
+            scale = (target_port_vol * 1.15) / port_ann_vol
             for sym in selected_assets:
                 target_weights[sym] = round(target_weights[sym] * scale, 6)
             allocated = sum(target_weights[sym] for sym in self._settings.tradeable_symbols)
@@ -125,9 +148,14 @@ class RegimeRotationStrategy:
                 f"{sym}:{target_weights[sym]:.0%}(P_bull={signals[sym].hmm.bull_prob:.2f},vol={signals[sym].garch.annualized_vol:.0%})"
                 for sym in selected_assets
             )
-            regime_summary = f"RISK_ON -> {top} | USDC:{target_weights['USDC']:.0%}"
+            regime_summary = (
+                f"RISK_ON[{self._settings.strategy_profile}] -> {top} | USDC:{target_weights['USDC']:.0%}"
+            )
         else:
-            regime_summary = "RISK_OFF -> 100% USDC (no asset passed HMM bull + GARCH vol filter)"
+            regime_summary = (
+                f"RISK_OFF[{self._settings.strategy_profile}] -> 100% USDC "
+                "(no asset passed HMM + GARCH + trend filter)"
+            )
 
         return RotationDecision(
             timestamp=ts,
@@ -143,44 +171,63 @@ class RegimeRotationStrategy:
         self,
         symbol: str,
         closes: np.ndarray,
+        highs: np.ndarray,
         log_ret: np.ndarray,
+        params: dict[str, float],
     ) -> AssetSignal:
         s = self._settings
+        periods_per_year = s.periods_per_year
+        bars_24h = 24 if s.bar_interval == "1h" else 6
+        bars_72h = 72 if s.bar_interval == "1h" else 18
+
         hmm = fit_and_filter_hmm(
             symbol=symbol,
             returns=log_ret,
             n_states=s.hmm_n_states,
             n_iter=s.hmm_n_iter,
             seed=s.hmm_seed,
-            bull_threshold=s.hmm_bull_prob_threshold,
+            bull_threshold=params["bull_threshold"],
         )
         garch = fit_garch_11(
             symbol=symbol,
             returns=log_ret,
             horizon=s.garch_forecast_horizon,
-            periods_per_year=BARS_PER_YEAR_4H,
+            periods_per_year=periods_per_year,
         )
 
-        # 24h (6 bars) and 72h (18 bars) momentum in log-return terms
-        mom_24h = float(np.sum(log_ret[-6:])) if log_ret.size >= 6 else float(np.sum(log_ret))
-        mom_72h = float(np.sum(log_ret[-18:])) if log_ret.size >= 18 else float(np.sum(log_ret))
+        mom_24h = float(np.sum(log_ret[-bars_24h:])) if log_ret.size >= bars_24h else float(np.sum(log_ret))
+        mom_72h = float(np.sum(log_ret[-bars_72h:])) if log_ret.size >= bars_72h else float(np.sum(log_ret))
 
-        # HMM expected next-bar return blended with recent realized drift
+        last_close = float(closes[-1])
+        macro_ema = _ema(closes, int(params["macro_ema_bars"]))
+        above_macro_ema = last_close >= macro_ema
+
+        # Donchian-style 72h breakout detection for aggressive mode
+        prior_window = highs[-(bars_72h + 1) : -1] if highs.size > bars_72h + 1 else highs[:-1]
+        prior_high = float(np.max(prior_window)) if prior_window.size > 0 else last_close
+        breakout_signal = bool(last_close > prior_high * 0.995 and mom_24h > 0.02)
+
         hmm_expected_bar = float(
             np.dot(np.asarray(hmm.state_probs), np.asarray(hmm.state_means))
         )
-        mom_bar_rate = 0.5 * (mom_24h / 6.0) + 0.5 * (mom_72h / 18.0)
-        expected_bar_return = 0.5 * hmm_expected_bar + 0.5 * mom_bar_rate
+        mom_bar_rate = (
+            (0.65 * (mom_24h / bars_24h) + 0.35 * (mom_72h / bars_72h))
+            if s.strategy_profile == "aggressive"
+            else (0.50 * (mom_24h / bars_24h) + 0.50 * (mom_72h / bars_72h))
+        )
+        expected_bar_return = (
+            (0.35 * hmm_expected_bar + 0.65 * mom_bar_rate)
+            if s.strategy_profile == "aggressive"
+            else (0.50 * hmm_expected_bar + 0.50 * mom_bar_rate)
+        )
 
-        # Volatility-dragged compound growth per 4h bar via qtmath.optimization
         vol_drag_growth_bar = float(
             qm.optimization.volatility_drag_growth(
                 expected_bar_return, garch.forecast_horizon_vol
             )
         )
 
-        # Fractional continuous Kelly via qtmath.risk (annualized)
-        expected_ann_return = expected_bar_return * BARS_PER_YEAR_4H
+        expected_ann_return = expected_bar_return * periods_per_year
         raw_kelly = float(
             qm.risk.kelly_continuous(
                 mu=expected_ann_return,
@@ -189,50 +236,57 @@ class RegimeRotationStrategy:
             )
         )
         kelly_weight = float(
-            np.clip(raw_kelly * s.kelly_fraction, 0.0, s.max_single_asset_weight)
+            np.clip(raw_kelly * params["kelly_fraction"], 0.0, s.max_single_asset_weight)
         )
 
-        # GARCH volatility-targeted weight
         vol_target_weight = float(
             np.clip(
-                s.target_annual_vol / max(garch.annualized_vol, 1e-4),
+                params["target_ann_vol"] / max(garch.annualized_vol, 1e-4),
                 0.0,
                 s.max_single_asset_weight,
             )
         )
 
-        # Edge hurdle: expected multi-bar gain over 24h should clear estimated round-trip swap cost
-        cost_hurdle = s.estimated_roundtrip_cost_bps / 10_000.0
-        expected_24h_edge = expected_bar_return * s.garch_forecast_horizon
+        cost_hurdle = params["cost_hurdle_bps"] / 10_000.0
+        expected_horizon_edge = expected_bar_return * s.garch_forecast_horizon
 
         rejection_reason: str | None = None
-        if hmm.bull_prob < s.hmm_bull_prob_threshold:
+        if s.use_macro_trend_filter and not above_macro_ema:
+            # In aggressive mode, allow a strong fresh breakout to override the macro EMA
+            if not (params["allow_breakout_override"] > 0.5 and breakout_signal and mom_72h > 0.0):
+                rejection_reason = (
+                    f"Below macro EMA({int(params['macro_ema_bars'])}): "
+                    f"close={last_close:.6g} < ema={macro_ema:.6g}"
+                )
+        if rejection_reason is None and hmm.bull_prob < params["bull_threshold"]:
+            if not (params["allow_breakout_override"] > 0.5 and breakout_signal and hmm.bull_prob >= 0.45):
+                rejection_reason = (
+                    f"HMM bull_prob {hmm.bull_prob:.2f} < {params['bull_threshold']:.2f}"
+                )
+        if rejection_reason is None and garch.annualized_vol > params["max_ann_vol"]:
             rejection_reason = (
-                f"HMM bull_prob {hmm.bull_prob:.2f} < {s.hmm_bull_prob_threshold:.2f}"
+                f"GARCH ann_vol {garch.annualized_vol:.2f} > {params['max_ann_vol']:.2f}"
             )
-        elif garch.annualized_vol > s.max_asset_annual_vol:
-            rejection_reason = (
-                f"GARCH ann_vol {garch.annualized_vol:.2f} > {s.max_asset_annual_vol:.2f}"
-            )
-        elif expected_bar_return <= 0.0 or mom_72h <= 0.0:
+        if rejection_reason is None and (expected_bar_return <= 0.0 or mom_72h <= 0.0):
             rejection_reason = (
                 f"Negative drift/momentum (exp_bar={expected_bar_return:.5f}, mom72h={mom_72h:.4f})"
             )
-        elif expected_24h_edge <= cost_hurdle:
+        if rejection_reason is None and expected_horizon_edge <= cost_hurdle:
             rejection_reason = (
-                f"Expected 24h edge {expected_24h_edge * 1e4:.1f}bps <= cost hurdle {s.estimated_roundtrip_cost_bps:.1f}bps"
+                f"Expected edge {expected_horizon_edge * 1e4:.1f}bps <= cost hurdle {params['cost_hurdle_bps']:.1f}bps"
             )
 
         eligible = rejection_reason is None
-        # Risk-adjusted composite score favoring high HMM bull prob, strong Sharpe-like drift,
-        # and calm GARCH volatility relative to long-run equilibrium.
         bar_sharpe = expected_bar_return / max(garch.forecast_horizon_vol, 1e-6)
         vol_penalty = 1.0 / (1.0 + max(0.0, garch.vol_ratio - 1.0))
-        composite_score = float(hmm.bull_prob * bar_sharpe * vol_penalty) if eligible else 0.0
+        breakout_boost = 1.25 if (breakout_signal and s.strategy_profile == "aggressive") else 1.0
+        composite_score = (
+            float(hmm.bull_prob * bar_sharpe * vol_penalty * breakout_boost) if eligible else 0.0
+        )
 
         return AssetSignal(
             symbol=symbol,
-            last_close=float(closes[-1]),
+            last_close=last_close,
             hmm=hmm,
             garch=garch,
             momentum_24h=mom_24h,
@@ -243,6 +297,9 @@ class RegimeRotationStrategy:
             vol_target_weight=vol_target_weight,
             composite_score=composite_score,
             eligible=eligible,
+            macro_ema=macro_ema,
+            above_macro_ema=above_macro_ema,
+            breakout_signal=breakout_signal,
             rejection_reason=rejection_reason,
         )
 
@@ -261,6 +318,6 @@ class RegimeRotationStrategy:
         cov_shrunk, delta = qm.linear_algebra.ledoit_wolf_covariance(mat)
         bar_port_vol = float(qm.linear_algebra.portfolio_volatility(weights, cov_shrunk))
         ann_port_vol = float(
-            qm.time_series.annualize_vol(bar_port_vol, periods=BARS_PER_YEAR_4H)
+            qm.time_series.annualize_vol(bar_port_vol, periods=self._settings.periods_per_year)
         )
         return ann_port_vol, float(delta)

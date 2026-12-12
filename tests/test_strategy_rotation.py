@@ -48,7 +48,12 @@ def test_strategy_rotates_into_clean_bull_asset() -> None:
         "BONK": _make_bars_from_returns(bear_ret * 1.3, 0.000002),
     }
 
-    settings = BotSettings(dry_run=True, max_positions=1)
+    settings = BotSettings(
+        dry_run=True,
+        max_positions=1,
+        enabled_symbols="SOL,JUP,RAY,BONK",
+        strategy_profile="balanced",
+    )
     decision = RegimeRotationStrategy(settings).evaluate(bars)
 
     assert decision.selected_assets == ["SOL"]
@@ -58,6 +63,17 @@ def test_strategy_rotates_into_clean_bull_asset() -> None:
     assert decision.target_weights["BONK"] == 0.0
     assert abs(sum(decision.target_weights.values()) - 1.0) < 1e-5
     assert all(w >= 0.0 for w in decision.target_weights.values())
+
+    # Aggressive profile should also select SOL with equal or higher vol-targeted allocation
+    agg_settings = BotSettings(
+        dry_run=True,
+        max_positions=1,
+        enabled_symbols="SOL,JUP,RAY,BONK",
+        strategy_profile="aggressive",
+    )
+    agg_decision = RegimeRotationStrategy(agg_settings).evaluate(bars)
+    assert agg_decision.selected_assets == ["SOL"]
+    assert agg_decision.target_weights["SOL"] >= decision.target_weights["SOL"]
 
 
 def test_strategy_parks_100pct_usdc_in_bear_regime() -> None:
@@ -72,7 +88,11 @@ def test_strategy_parks_100pct_usdc_in_bear_regime() -> None:
         "BONK": _make_bars_from_returns(bear_b, 0.000003),
     }
 
-    settings = BotSettings(dry_run=True, max_positions=1)
+    settings = BotSettings(
+        dry_run=True,
+        max_positions=1,
+        enabled_symbols="SOL,JUP,RAY,BONK",
+    )
     decision = RegimeRotationStrategy(settings).evaluate(bars)
 
     assert decision.selected_assets == []

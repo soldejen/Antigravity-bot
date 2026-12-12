@@ -1,20 +1,37 @@
-"""Solana JSON-RPC balance queries and solders VersionedTransaction signing."""
+"""Solana JSON-RPC balance queries, transaction signing, and allowlisted USDC sweeps."""
 
 from __future__ import annotations
 
 import base64
 import json
+import struct
 from typing import Dict, Optional
 
 import base58
 import httpx
+from solders.hash import Hash
+from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
+from solders.message import MessageV0
+from solders.pubkey import Pubkey
 from solders.transaction import VersionedTransaction
 
-from antigravity_bot.config import ALL_TOKENS, TOKENS_BY_MINT
+from antigravity_bot.config import ALL_TOKENS, TOKENS_BY_MINT, USDC_TOKEN
 
 LAMPORTS_PER_SOL = 1_000_000_000
 SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+
+
+def derive_ata(owner: Pubkey, mint: Pubkey) -> Pubkey:
+    """Derive the canonical SPL Associated Token Account address."""
+    token_prog = Pubkey.from_string(SPL_TOKEN_PROGRAM_ID)
+    ata_prog = Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID)
+    pda, _bump = Pubkey.find_program_address(
+        [bytes(owner), bytes(token_prog), bytes(mint)],
+        ata_prog,
+    )
+    return pda
 
 
 def load_keypair(secret: str) -> Keypair:
@@ -32,7 +49,7 @@ def load_keypair(secret: str) -> Keypair:
 
 
 class SolanaWalletClient:
-    """Queries on-chain SOL + SPL token balances and signs Jupiter transactions."""
+    """Queries on-chain SOL + SPL token balances, signs swaps, and executes allowlisted USDC sweeps."""
 
     def __init__(
         self,
@@ -100,3 +117,54 @@ class SolanaWalletClient:
         unsigned_tx = VersionedTransaction.from_bytes(raw_bytes)
         signed_tx = VersionedTransaction(unsigned_tx.message, [self._keypair])
         return base64.b64encode(bytes(signed_tx)).decode("ascii")
+
+    def transfer_usdc_to_allowlisted(
+        self,
+        destination_wallet: str,
+        allowlisted_destination: str,
+        amount_usdc: float,
+    ) -> str:
+        """Send SPL USDC strictly to an allowlisted cold wallet's existing USDC ATA."""
+        if not allowlisted_destination or destination_wallet.strip() != allowlisted_destination.strip():
+            raise ValueError("Refusing USDC sweep: destination does not match allowlisted address")
+
+        raw_amount = USDC_TOKEN.to_raw_amount(amount_usdc)
+        if raw_amount <= 0:
+            raise ValueError("USDC sweep amount must be positive")
+
+        owner_pk = self._keypair.pubkey()
+        dest_pk = Pubkey.from_string(destination_wallet.strip())
+        usdc_mint = Pubkey.from_string(USDC_TOKEN.mint)
+        token_prog = Pubkey.from_string(SPL_TOKEN_PROGRAM_ID)
+
+        src_ata = derive_ata(owner_pk, usdc_mint)
+        dst_ata = derive_ata(dest_pk, usdc_mint)
+
+        # SPL Token TransferChecked instruction (opcode 12: u8 opcode + u64 amount + u8 decimals)
+        ix_data = struct.pack("<BQB", 12, raw_amount, USDC_TOKEN.decimals)
+        ix = Instruction(
+            program_id=token_prog,
+            accounts=[
+                AccountMeta(pubkey=src_ata, is_signer=False, is_writable=True),
+                AccountMeta(pubkey=usdc_mint, is_signer=False, is_writable=False),
+                AccountMeta(pubkey=dst_ata, is_signer=False, is_writable=True),
+                AccountMeta(pubkey=owner_pk, is_signer=True, is_writable=False),
+            ],
+            data=ix_data,
+        )
+
+        bh_res = self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+        recent_blockhash = Hash.from_string(bh_res["value"]["blockhash"])
+        msg = MessageV0.try_compile(
+            payer=owner_pk,
+            instructions=[ix],
+            address_lookup_table_accounts=[],
+            recent_blockhash=recent_blockhash,
+        )
+        tx = VersionedTransaction(msg, [self._keypair])
+        tx_b64 = base64.b64encode(bytes(tx)).decode("ascii")
+        sig = self._rpc(
+            "sendTransaction",
+            [tx_b64, {"encoding": "base64", "preflightCommitment": "confirmed"}],
+        )
+        return str(sig)

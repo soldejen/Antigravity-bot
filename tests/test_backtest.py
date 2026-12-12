@@ -38,6 +38,7 @@ def test_walk_forward_backtest_runs_cleanly_and_preserves_gas_reserve() -> None:
 
     settings = BotSettings(
         dry_run=True,
+        enabled_symbols="SOL,JUP,RAY,BONK",
         initial_capital_usd=50.0,
         equity_floor_usd=40.0,
         gas_reserve_sol=0.05,

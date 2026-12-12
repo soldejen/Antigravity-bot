@@ -1,4 +1,4 @@
-"""Typed domain models for market data, quant signals, risk, and execution."""
+"""Typed domain models for market data, quant signals, risk, sweeps, and execution."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class GARCHVolatilityResult:
 
 @dataclass(frozen=True)
 class AssetSignal:
-    """Combined HMM + GARCH + momentum + qtmath Kelly/vol-drag score for an asset."""
+    """Combined HMM + GARCH + momentum + macro EMA + qtmath Kelly/vol-drag score."""
 
     symbol: str
     last_close: float
@@ -75,6 +75,9 @@ class AssetSignal:
     vol_target_weight: float
     composite_score: float
     eligible: bool
+    macro_ema: float = 0.0
+    above_macro_ema: bool = True
+    breakout_signal: bool = False
     rejection_reason: Optional[str] = None
 
 
@@ -96,7 +99,7 @@ class PortfolioSnapshot:
     """Mark-to-market snapshot of spot wallet balances."""
 
     timestamp: str
-    balances: Dict[str, float]  # UI units for USDC, SOL, JUP, RAY, BONK
+    balances: Dict[str, float]  # UI units for USDC + tradeable tokens
     prices_usd: Dict[str, float]
     values_usd: Dict[str, float]
     total_equity_usd: float
@@ -111,7 +114,7 @@ class RebalanceOrder:
     """Planned spot swap between a tradeable token and USDC."""
 
     side: str  # "SELL" or "BUY"
-    symbol: str  # risk token symbol (SOL, JUP, RAY, BONK)
+    symbol: str  # risk token symbol (SOL, JUP, RAY, BONK, WIF, TROLL)
     input_symbol: str
     output_symbol: str
     input_mint: str
@@ -162,6 +165,19 @@ class ExecutionResult:
 
 
 @dataclass(frozen=True)
+class SweepResult:
+    """Outcome of an allowlisted USDC profit auto-sweep."""
+
+    executed: bool
+    dry_run: bool
+    amount_usdc: float
+    destination: str
+    status: str
+    signature: Optional[str] = None
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class RiskEvaluation:
     """Output of hard safety checks before execution."""
 
@@ -179,7 +195,7 @@ class RiskEvaluation:
 
 @dataclass(frozen=True)
 class CycleReport:
-    """Complete audit record for a single 4h bot cycle."""
+    """Complete audit record for a single trading cycle."""
 
     cycle_id: str
     timestamp: str
@@ -189,6 +205,7 @@ class CycleReport:
     decision: Optional[RotationDecision]
     risk: RiskEvaluation
     executions: List[ExecutionResult]
+    sweep: Optional[SweepResult] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
