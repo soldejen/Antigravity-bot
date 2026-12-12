@@ -1,0 +1,39 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: antigravity-bot
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          maxRetries: 1
+          timeoutSeconds: 300
+          serviceAccountName: antigravity-bot-sa@PROJECT_ID.iam.gserviceaccount.com
+          containers:
+            - image: REGION-docker.pkg.dev/PROJECT_ID/antigravity-bot/antigravity-bot:latest
+              args: ["antigravity-bot", "run-once"]
+              resources:
+                limits:
+                  cpu: "1"
+                  memory: "512Mi"
+              env:
+                - name: DRY_RUN
+                  value: "true"
+                - name: LOG_FORMAT
+                  value: "json"
+                - name: INITIAL_CAPITAL_USD
+                  value: "50.0"
+                - name: EQUITY_FLOOR_USD
+                  value: "40.0"
+                - name: GAS_RESERVE_SOL
+                  value: "0.05"
+                - name: MAX_POSITIONS
+                  value: "1"
+                - name: GCS_STATE_BUCKET
+                  value: "PROJECT_ID-antigravity-bot-state"
+                - name: GCS_STATE_OBJECT
+                  value: "state/bot_state.db"
