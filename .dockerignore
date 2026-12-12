@@ -5,7 +5,7 @@ venv
 __pycache__
 *.pyc
 .pytest_cache
-data/
+/data/
 *.db
 .env
 .env.*
