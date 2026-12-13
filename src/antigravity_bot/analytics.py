@@ -296,10 +296,14 @@ def compute_dashboard_metrics(
         except json.JSONDecodeError:
             pass
 
+    effective_dry_run = (
+        bool(latest_cycle["dry_run"]) if latest_cycle is not None else settings.dry_run
+    )
+
     return {
         "generated_at": now_dt.isoformat(),
         "config": {
-            "dry_run": settings.dry_run,
+            "dry_run": effective_dry_run,
             "strategy_profile": settings.strategy_profile,
             "bar_interval": settings.bar_interval,
             "enabled_symbols": list(settings.tradeable_symbols),

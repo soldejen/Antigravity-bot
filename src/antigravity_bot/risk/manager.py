@@ -324,7 +324,7 @@ class RiskManager:
                 continue
 
             sell_usd = abs(delta_w) * deployable
-            min_threshold = 1.0 if target_w == 0.0 else s.min_trade_usd
+            min_threshold = s.min_trade_usd if (sym == "SOL" or target_w > 0.0) else 1.0
             if sell_usd < min_threshold:
                 continue
 

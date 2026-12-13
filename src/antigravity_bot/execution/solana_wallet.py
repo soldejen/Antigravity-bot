@@ -12,7 +12,7 @@ import httpx
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
-from solders.message import MessageV0
+from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.transaction import VersionedTransaction
 
@@ -112,10 +112,26 @@ class SolanaWalletClient:
         return balances
 
     def sign_versioned_transaction_b64(self, tx_b64: str) -> str:
-        """Deserialize, sign with the configured Keypair, and re-encode as base64."""
+        """Deserialize, sign our wallet's required signer slot, and re-encode as base64.
+
+        Supports both single-signer transactions and multi-signer transactions
+        (such as JupiterZ RFQ or gas-sponsored swaps where Jupiter or a market
+        maker occupies another required signer slot).
+        """
         raw_bytes = base64.b64decode(tx_b64)
         unsigned_tx = VersionedTransaction.from_bytes(raw_bytes)
-        signed_tx = VersionedTransaction(unsigned_tx.message, [self._keypair])
+        msg = unsigned_tx.message
+        num_req = msg.header.num_required_signatures
+        signer_keys = list(msg.account_keys[:num_req])
+        my_pubkey = self._keypair.pubkey()
+        if my_pubkey not in signer_keys:
+            raise ValueError(
+                f"Configured wallet {my_pubkey} is not among the transaction's required signers"
+            )
+        signer_idx = signer_keys.index(my_pubkey)
+        sigs = list(unsigned_tx.signatures)
+        sigs[signer_idx] = self._keypair.sign_message(to_bytes_versioned(msg))
+        signed_tx = VersionedTransaction.populate(msg, sigs)
         return base64.b64encode(bytes(signed_tx)).decode("ascii")
 
     def transfer_usdc_to_allowlisted(

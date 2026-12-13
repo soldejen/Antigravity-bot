@@ -110,3 +110,43 @@ def test_dry_run_broker_rejects_excessive_price_impact() -> None:
     res = broker.execute_order(order, PRICES)
     assert res.executed is False
     assert res.status == "REJECTED_PRICE_IMPACT"
+
+
+def test_wallet_signs_multi_signer_jupiter_v2_transaction() -> None:
+    import base64
+    import json
+
+    from solders.hash import Hash
+    from solders.instruction import AccountMeta, Instruction
+    from solders.keypair import Keypair
+    from solders.message import MessageV0
+    from solders.pubkey import Pubkey
+    from solders.signature import Signature
+    from solders.transaction import VersionedTransaction
+
+    from antigravity_bot.execution.solana_wallet import SolanaWalletClient
+
+    sponsor = Keypair()
+    taker = Keypair()
+    wallet = SolanaWalletClient(
+        rpc_url="https://api.mainnet-beta.solana.com",
+        private_key=json.dumps(list(bytes(taker))),
+    )
+    ix = Instruction(
+        program_id=Pubkey.from_string("11111111111111111111111111111111"),
+        accounts=[
+            AccountMeta(sponsor.pubkey(), is_signer=True, is_writable=True),
+            AccountMeta(taker.pubkey(), is_signer=True, is_writable=True),
+        ],
+        data=b"\x01",
+    )
+    msg = MessageV0.try_compile(sponsor.pubkey(), [ix], [], Hash.default())
+    unsigned = VersionedTransaction.populate(msg, [Signature.default(), Signature.default()])
+    signed_b64 = wallet.sign_versioned_transaction_b64(
+        base64.b64encode(bytes(unsigned)).decode("ascii")
+    )
+    decoded = VersionedTransaction.from_bytes(base64.b64decode(signed_b64))
+    assert len(decoded.signatures) == 2
+    assert decoded.signatures[0] == Signature.default()
+    assert decoded.signatures[1] != Signature.default()
+
