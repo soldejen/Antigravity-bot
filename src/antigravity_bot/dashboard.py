@@ -221,7 +221,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             <th>Regime <span class="tip" tabindex="0" data-title="Regime Label" data-body="BULL when HMM bull probability clears the entry threshold with positive state drift; otherwise BEAR.">?</span></th>
             <th>GARCH Vol <span class="tip" tabindex="0" data-title="GARCH Annualized Volatility" data-body="Next-24h forecasted price choppiness from a GARCH(1,1) model. Higher volatility automatically shrinks position size or blocks buying during crashes.">?</span></th>
             <th>24h / 72h Mom <span class="tip" tabindex="0" data-title="24h &amp; 72h Momentum" data-body="Recent 1-day and 3-day price change. Positive momentum is required so the bot doesn't buy falling knives.">?</span></th>
-            <th>Macro EMA <span class="tip" tabindex="0" data-title="Macro Trend EMA" data-body="Multi-day exponential moving average (8-day in Aggressive mode, 20-day in Balanced mode). Requiring price above this line cuts bear-market whipsaw trades.">?</span></th>
+            <th>Macro EMA <span class="tip" tabindex="0" data-title="Macro Trend EMA" data-body="Multi-bar exponential moving average (48 bars in Aggressive = 2d on 1h bars or 8d on 4h bars; 120 bars in Balanced). Requiring price above this line cuts bear-market whipsaw trades.">?</span></th>
             <th>Decision / Why Skipped</th>
           </tr>
         </thead>
@@ -268,6 +268,11 @@ const fmtLocalTime = iso => {
   const d = new Date(iso);
   return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 };
+const fmtCadence = sec => {
+  const s = Number(sec || 14400);
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m`;
+  return `${Math.round(s / 3600)}h`;
+};
 
 let latestData = null;
 let selectedHours = 0; // 0 = All
@@ -312,7 +317,9 @@ document.querySelectorAll("#range-btns button").forEach(btn => {
 });
 
 function buildPlainEnglishSummary(d) {
-  const h = d.health, p = d.portfolio;
+  const h = d.health, p = d.portfolio, cfg = d.config;
+  const cad = fmtCadence(cfg.cycle_interval_seconds);
+  const bar = cfg.bar_interval || "1h";
   if (h.kill_switch_active) {
     return "Kill switch is triggered — trading is halted and funds are parked safely in USDC cash.";
   }
@@ -321,12 +328,12 @@ function buildPlainEnglishSummary(d) {
   const tradeableSol = Math.max(0, Number((p.balances || {}).SOL || 0) - Number(h.gas_reserve_sol || 0.05));
   if (held.length > 0) {
     const names = held.map(([s]) => s).join(", ");
-    return `Bot is actively holding ${names} in an uptrend and monitoring every 4 hours.`;
+    return `Bot is actively holding ${names} in an uptrend (checking every ${cad} on ${bar} bars).`;
   }
-  if (tradeableSol > 0.005) {
-    return "Bot is actively holding SOL above its 0.05 SOL gas reserve and monitoring every 4 hours.";
+  if (tradeableSol > 0.03) {
+    return `Bot is actively holding SOL above its gas reserve (checking every ${cad} on ${bar} bars).`;
   }
-  return "Bot is healthy and parked 100% in USDC cash — waiting for a confirmed uptrend before buying.";
+  return `Bot is healthy and parked 100% in USDC cash — checking every ${cad} on ${bar} bars for an uptrend.`;
 }
 
 function renderInteractiveChart(d) {
@@ -466,7 +473,7 @@ async function loadMetrics(force = false) {
   hp.className = "pill " + (h.status === "HEALTHY" ? "ok" : (h.status === "KILL_SWITCH" ? "err" : "warn"));
 
   const mp = document.getElementById("mode-pill");
-  mp.textContent = `${cfg.dry_run ? "DRY RUN" : "LIVE"} · ${cfg.strategy_profile.toUpperCase()}`;
+  mp.textContent = `${cfg.dry_run ? "DRY RUN" : "LIVE"} · ${cfg.strategy_profile.toUpperCase()} · ${cfg.bar_interval || "1h"}/${fmtCadence(cfg.cycle_interval_seconds)}`;
   mp.className = "pill " + (cfg.dry_run ? "info" : "warn");
 
   document.getElementById("last-run-short").textContent =
@@ -574,9 +581,10 @@ async function loadMetrics(force = false) {
   }).join("") : '<tr><td colspan="9" class="muted">No signals recorded yet.</td></tr>';
 
   // Advanced risk cards inside second drawer
+  const barLbl = cfg.bar_interval || "1h";
   document.getElementById("adv-risk-row").innerHTML = [
     ["Max Drawdown", `${r.max_drawdown_pct}%`, "Largest peak-to-trough percentage drop since tracking started."],
-    ["4h 95% VaR / ES", `${fmtUsd(r.var_95_usd)} / ${fmtUsd(r.es_95_usd)}`, "Estimated 4-hour 95% Value-at-Risk and tail Expected Shortfall of current open holdings ($0 when in 100% USDC)."],
+    [`${barLbl} 95% VaR / ES`, `${fmtUsd(r.var_95_usd)} / ${fmtUsd(r.es_95_usd)}`, `Estimated ${barLbl} 95% Value-at-Risk and tail Expected Shortfall of current open holdings ($0 when in 100% USDC).`],
     ["Profit Factor / Fees", `${st.profit_factor ?? "—"} · ${fmtUsd(st.estimated_fees_usd)}`, "Profit Factor = total gross gains divided by gross losses (>1.0 is profitable). Fees = estimated Jupiter swap fees."],
   ].map(([lbl, val, body]) => `
     <div class="mini">

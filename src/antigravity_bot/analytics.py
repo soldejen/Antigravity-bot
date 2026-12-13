@@ -162,7 +162,7 @@ def compute_dashboard_metrics(
 ) -> Dict[str, Any]:
     """Build complete health, PnL window, trade statistics, and regime analytics report."""
     now_dt = datetime.now(timezone.utc)
-    cycles = store.get_cycles(limit=2000)
+    cycles = store.get_cycles(limit=5000)
     trades = store.get_trades(limit=2000)
     sweeps = store.get_sweeps(limit=500)
     ks_active, ks_reason, ks_ts = store.get_kill_switch_state()
@@ -306,6 +306,7 @@ def compute_dashboard_metrics(
             "dry_run": effective_dry_run,
             "strategy_profile": settings.strategy_profile,
             "bar_interval": settings.bar_interval,
+            "cycle_interval_seconds": settings.cycle_interval_seconds,
             "enabled_symbols": list(settings.tradeable_symbols),
             "equity_floor_usd": settings.equity_floor_usd,
             "gas_reserve_sol": settings.gas_reserve_sol,
@@ -360,7 +361,7 @@ def compute_dashboard_metrics(
         },
         "trade_stats": trade_stats,
         "latest_signals": latest_signals,
-        "equity_curve": equity_curve_points[-200:],
+        "equity_curve": equity_curve_points[-1000:],
         "recent_trades": list(reversed(trades[-50:])),
         "recent_round_trips": list(reversed(round_trips[-50:])),
         "recent_sweeps": list(reversed(sweeps[-20:])),

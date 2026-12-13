@@ -25,6 +25,9 @@ SA_NAME="${SA_NAME:-antigravity-bot-sa}"
 STATE_BUCKET="${STATE_BUCKET:-${PROJECT_ID}-antigravity-bot-state}"
 DRY_RUN="${DRY_RUN:-true}"
 STRATEGY_PROFILE="${STRATEGY_PROFILE:-aggressive}"
+BAR_INTERVAL="${BAR_INTERVAL:-1h}"
+CYCLE_INTERVAL_SECONDS="${CYCLE_INTERVAL_SECONDS:-900}"
+SCHEDULER_CRON="${SCHEDULER_CRON:-2,17,32,47 * * * *}"
 ENABLED_SYMBOLS="${ENABLED_SYMBOLS:-SOL,JUP,RAY,BONK,WIF,TROLL}"
 USE_MACRO_TREND_FILTER="${USE_MACRO_TREND_FILTER:-true}"
 DEPLOY_DASHBOARD="${DEPLOY_DASHBOARD:-true}"
@@ -39,7 +42,7 @@ fi
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}:latest"
 
-echo "==> Deploying ${JOB_NAME} to project=${PROJECT_ID}, region=${REGION}, DRY_RUN=${DRY_RUN}, PROFILE=${STRATEGY_PROFILE}"
+echo "==> Deploying ${JOB_NAME} to project=${PROJECT_ID}, region=${REGION}, DRY_RUN=${DRY_RUN}, PROFILE=${STRATEGY_PROFILE}, BAR=${BAR_INTERVAL}"
 gcloud config set project "${PROJECT_ID}" >/dev/null
 
 echo "==> 1/8 Enabling required Google Cloud APIs..."
@@ -91,7 +94,7 @@ gcloud builds submit \
 
 echo "==> 6/8 Deploying Cloud Run Job (${JOB_NAME})..."
 # Use ^@^ delimiter so ENABLED_SYMBOLS commas are passed cleanly
-JOB_ENV="^@^DRY_RUN=${DRY_RUN}@LOG_FORMAT=json@STRATEGY_PROFILE=${STRATEGY_PROFILE}@ENABLED_SYMBOLS=${ENABLED_SYMBOLS}@USE_MACRO_TREND_FILTER=${USE_MACRO_TREND_FILTER}@INITIAL_CAPITAL_USD=50.0@EQUITY_FLOOR_USD=40.0@GAS_RESERVE_SOL=0.05@MAX_POSITIONS=1@GCS_STATE_BUCKET=${STATE_BUCKET}@GCS_STATE_OBJECT=state/bot_state.db"
+JOB_ENV="^@^DRY_RUN=${DRY_RUN}@LOG_FORMAT=json@STRATEGY_PROFILE=${STRATEGY_PROFILE}@BAR_INTERVAL=${BAR_INTERVAL}@CYCLE_INTERVAL_SECONDS=${CYCLE_INTERVAL_SECONDS}@ENABLED_SYMBOLS=${ENABLED_SYMBOLS}@USE_MACRO_TREND_FILTER=${USE_MACRO_TREND_FILTER}@INITIAL_CAPITAL_USD=50.0@EQUITY_FLOOR_USD=40.0@GAS_RESERVE_SOL=0.05@MAX_POSITIONS=1@GCS_STATE_BUCKET=${STATE_BUCKET}@GCS_STATE_OBJECT=state/bot_state.db"
 
 if gcloud run jobs describe "${JOB_NAME}" --region="${REGION}" >/dev/null 2>&1; then
   gcloud run jobs update "${JOB_NAME}" \
@@ -117,12 +120,12 @@ else
     --set-env-vars="${JOB_ENV}"
 fi
 
-echo "==> 7/8 Configuring Cloud Scheduler (${SCHEDULER_NAME} at '2 */4 * * *' UTC)..."
+echo "==> 7/8 Configuring Cloud Scheduler (${SCHEDULER_NAME} at '${SCHEDULER_CRON}' UTC)..."
 JOB_URI="https://${REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${PROJECT_ID}/jobs/${JOB_NAME}:run"
 if gcloud scheduler jobs describe "${SCHEDULER_NAME}" --location="${REGION}" >/dev/null 2>&1; then
   gcloud scheduler jobs update http "${SCHEDULER_NAME}" \
     --location="${REGION}" \
-    --schedule="2 */4 * * *" \
+    --schedule="${SCHEDULER_CRON}" \
     --time-zone="UTC" \
     --uri="${JOB_URI}" \
     --http-method=POST \
@@ -130,7 +133,7 @@ if gcloud scheduler jobs describe "${SCHEDULER_NAME}" --location="${REGION}" >/d
 else
   gcloud scheduler jobs create http "${SCHEDULER_NAME}" \
     --location="${REGION}" \
-    --schedule="2 */4 * * *" \
+    --schedule="${SCHEDULER_CRON}" \
     --time-zone="UTC" \
     --uri="${JOB_URI}" \
     --http-method=POST \
@@ -142,7 +145,7 @@ if [[ "${DEPLOY_DASHBOARD}" == "true" ]]; then
   if [[ -z "${DASHBOARD_TOKEN}" ]]; then
     DASHBOARD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
   fi
-  DASH_ENV="^@^DRY_RUN=${DRY_RUN}@LOG_FORMAT=json@STRATEGY_PROFILE=${STRATEGY_PROFILE}@ENABLED_SYMBOLS=${ENABLED_SYMBOLS}@INITIAL_CAPITAL_USD=50.0@EQUITY_FLOOR_USD=40.0@GAS_RESERVE_SOL=0.05@GCS_STATE_BUCKET=${STATE_BUCKET}@GCS_STATE_OBJECT=state/bot_state.db@DASHBOARD_TOKEN=${DASHBOARD_TOKEN}"
+  DASH_ENV="^@^DRY_RUN=${DRY_RUN}@LOG_FORMAT=json@STRATEGY_PROFILE=${STRATEGY_PROFILE}@BAR_INTERVAL=${BAR_INTERVAL}@CYCLE_INTERVAL_SECONDS=${CYCLE_INTERVAL_SECONDS}@ENABLED_SYMBOLS=${ENABLED_SYMBOLS}@INITIAL_CAPITAL_USD=50.0@EQUITY_FLOOR_USD=40.0@GAS_RESERVE_SOL=0.05@GCS_STATE_BUCKET=${STATE_BUCKET}@GCS_STATE_OBJECT=state/bot_state.db@DASHBOARD_TOKEN=${DASHBOARD_TOKEN}"
   gcloud run deploy "${DASHBOARD_SERVICE}" \
     --region="${REGION}" \
     --image="${IMAGE_URI}" \
