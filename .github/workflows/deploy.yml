@@ -1,0 +1,139 @@
+name: Deploy to GCP
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Dockerfile"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+    inputs:
+      execute_job_now:
+        description: "Trigger one immediate Cloud Run Job execution after deploy"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+  id-token: write  # Required for keyless GCP Workload Identity Federation (WIF)
+
+concurrency:
+  group: deploy-gcp-main
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT_ID: antigracity-bot
+  GCP_REGION: us-central1
+  AR_REPO: antigravity-bot
+  IMAGE_NAME: antigravity-bot
+  JOB_NAME: antigravity-bot
+  DASHBOARD_SERVICE: antigravity-dashboard
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e ".[dev]"
+      - name: Run pytest
+        run: pytest -v
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      HAS_WIF: ${{ secrets.GCP_WIF_PROVIDER != '' && secrets.GCP_SA_EMAIL != '' }}
+      HAS_KEY: ${{ secrets.GCP_SA_KEY != '' }}
+    steps:
+      - name: Check GCP deployment credentials
+        id: check_auth
+        run: |
+          if [[ "${HAS_WIF}" == "true" ]]; then
+            echo "mode=wif" >> "$GITHUB_OUTPUT"
+            echo "Using keyless Workload Identity Federation (WIF)."
+          elif [[ "${HAS_KEY}" == "true" ]]; then
+            echo "mode=key" >> "$GITHUB_OUTPUT"
+            echo "Using GCP_SA_KEY repository secret."
+          else
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping GCP deploy — configure GCP_WIF_PROVIDER + GCP_SA_EMAIL (recommended) or GCP_SA_KEY in GitHub Repo Secrets to enable automatic deploys."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check_auth.outputs.mode != 'none'
+
+      - name: Authenticate to Google Cloud (Keyless WIF)
+        if: steps.check_auth.outputs.mode == 'wif'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Authenticate to Google Cloud (Service Account Key)
+        if: steps.check_auth.outputs.mode == 'key'
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        if: steps.check_auth.outputs.mode != 'none'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Configure Docker auth for Artifact Registry
+        if: steps.check_auth.outputs.mode != 'none'
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Build and push Docker image
+        if: steps.check_auth.outputs.mode != 'none'
+        run: |
+          IMAGE_BASE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}"
+          docker build \
+            -t "${IMAGE_BASE}:${GITHUB_SHA}" \
+            -t "${IMAGE_BASE}:latest" \
+            .
+          docker push "${IMAGE_BASE}:${GITHUB_SHA}"
+          docker push "${IMAGE_BASE}:latest"
+
+      - name: Update Cloud Run Job image in place (preserves live env vars & Secret Manager refs)
+        if: steps.check_auth.outputs.mode != 'none'
+        run: |
+          IMAGE_TAG="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}:${GITHUB_SHA}"
+          gcloud run jobs update "${JOB_NAME}" \
+            --region="${GCP_REGION}" \
+            --project="${GCP_PROJECT_ID}" \
+            --image="${IMAGE_TAG}" \
+            --quiet
+
+      - name: Update Cloud Run Dashboard image in place (remains key-less)
+        if: steps.check_auth.outputs.mode != 'none'
+        run: |
+          IMAGE_TAG="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}:${GITHUB_SHA}"
+          gcloud run services update "${DASHBOARD_SERVICE}" \
+            --region="${GCP_REGION}" \
+            --project="${GCP_PROJECT_ID}" \
+            --image="${IMAGE_TAG}" \
+            --quiet
+
+      - name: Optional immediate job execution
+        if: steps.check_auth.outputs.mode != 'none' && github.event_name == 'workflow_dispatch' && inputs.execute_job_now == 'true'
+        run: |
+          gcloud run jobs execute "${JOB_NAME}" \
+            --region="${GCP_REGION}" \
+            --project="${GCP_PROJECT_ID}" \
+            --wait

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import statistics
-from collections import deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -129,6 +129,61 @@ def _summarize_round_trips(round_trips: List[Dict[str, Any]], all_trades: List[D
         "profit_factor": profit_factor,
         "realized_pnl_usd": round(sum(rt["pnl_usd"] for rt in round_trips), 4),
         "estimated_fees_usd": round(est_fees_usd, 4),
+    }
+
+
+def _compute_signal_diagnostics(cycles: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Summarize historical RISK_ON/RISK_OFF frequency and per-token filter blockers."""
+    risk_on = sum(1 for c in cycles if "RISK_ON" in str(c.get("regime_summary", "")))
+    by_sym_blockers: Dict[str, Counter] = defaultdict(Counter)
+    above_ema: Counter = Counter()
+    eligible: Counter = Counter()
+    seen: Counter = Counter()
+
+    for cyc in cycles:
+        raw_sigs = cyc.get("signals_json")
+        if not raw_sigs:
+            continue
+        try:
+            sigs = json.loads(raw_sigs)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(sigs, dict):
+            continue
+        for sym, s in sigs.items():
+            if not isinstance(s, dict):
+                continue
+            seen[sym] += 1
+            if s.get("above_macro_ema"):
+                above_ema[sym] += 1
+            if s.get("eligible"):
+                eligible[sym] += 1
+                by_sym_blockers[sym]["ELIGIBLE"] += 1
+            else:
+                reason = str(s.get("rejection_reason") or "Unknown")
+                bucket = reason.split(":")[0].split("(")[0].strip()
+                if bucket.startswith("HMM bull_prob"):
+                    bucket = "HMM bull_prob < threshold"
+                elif bucket.startswith("Expected edge"):
+                    bucket = "Expected edge <= cost hurdle"
+                elif bucket.startswith("GARCH ann_vol"):
+                    bucket = "GARCH vol > cap"
+                by_sym_blockers[sym][bucket] += 1
+
+    per_token: Dict[str, Any] = {}
+    for sym in sorted(seen.keys()):
+        per_token[sym] = {
+            "cycles_evaluated": seen[sym],
+            "above_macro_ema_count": above_ema[sym],
+            "eligible_count": eligible[sym],
+            "blockers": dict(by_sym_blockers[sym].most_common(5)),
+        }
+
+    return {
+        "total_cycles": len(cycles),
+        "risk_on_cycles": risk_on,
+        "risk_off_cycles": len(cycles) - risk_on,
+        "per_token": per_token,
     }
 
 
@@ -360,6 +415,7 @@ def compute_dashboard_metrics(
             "es_95_usd": round(float(latest_cycle["es_95_usd"]), 4) if latest_cycle else 0.0,
         },
         "trade_stats": trade_stats,
+        "diagnostics": _compute_signal_diagnostics(cycles),
         "latest_signals": latest_signals,
         "equity_curve": equity_curve_points[-1000:],
         "recent_trades": list(reversed(trades[-50:])),
