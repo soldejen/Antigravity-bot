@@ -36,6 +36,23 @@ def test_hmm_handles_flat_series() -> None:
     assert abs(sum(res.state_probs) - 1.0) < 1e-6
 
 
+def test_hmm_avoids_label_flip_between_calm_and_turbulent_regimes() -> None:
+    # Reproduce the exact 1h crypto RAY edge case:
+    # - Turbulent regime has 4x higher std (0.035) and slightly positive mean (+0.0004)
+    # - Calm regime has low std (0.007) and near-zero mean (-0.0001)
+    # Geometric growth (mu - 0.5*sigma^2) keeps the calm regime labeled BULL.
+    rng = np.random.default_rng(101)
+    turbulent = rng.normal(0.0, 0.035, 100)
+    turbulent = turbulent - np.mean(turbulent) + 0.0004
+    calm = rng.normal(0.0, 0.007, 260)
+    calm = calm - np.mean(calm) - 0.0001
+
+    r = np.concatenate([turbulent, calm])
+    res = fit_and_filter_hmm("RAY", r, n_states=2, n_iter=100, seed=42, bull_threshold=0.52)
+    assert res.regime_label == "BULL"
+    assert res.bull_prob > 0.75
+
+
 def test_garch_11_stationarity_and_volatility_clustering() -> None:
     rng = np.random.default_rng(123)
     # Generate calm returns then inject a volatility shock at the end

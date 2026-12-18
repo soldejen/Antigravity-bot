@@ -58,15 +58,27 @@ def fit_and_filter_hmm(
     stationary = qm.research.stationary_distribution(P)
     durations = qm.research.expected_duration(P)
 
-    bull_idx = n_states - 1
-    bear_idx = 0
+    # Identify bull vs bear by geometric / volatility-drag growth (mu - 0.5 * sigma^2)
+    # rather than raw mean alone. On noisy 1h crypto bars, a high-volatility spike
+    # state (e.g. std ~3%/hr) can momentarily have a slightly higher sample mean than
+    # the calm state (std ~0.8%/hr) by +0.03%, causing raw-mean sorting to flip
+    # BULL/BEAR labels instantaneously even during a steady uptrend.
+    geo_growth = np.array(
+        [
+            float(qm.optimization.volatility_drag_growth(float(m), float(s)))
+            for m, s in zip(means, stds)
+        ],
+        dtype=float,
+    )
+    bull_idx = int(np.argmax(geo_growth))
+    bear_idx = int(np.argmin(geo_growth))
     bull_prob = float(latest_probs[bull_idx])
     bear_prob = float(latest_probs[bear_idx])
 
-    # Require bull state to actually have strictly positive (or higher-than-bear) mean
+    # Require bull state to actually have strictly higher geometric growth than bear
     regime_label = (
         "BULL"
-        if (bull_prob >= bull_threshold and float(means[bull_idx]) > float(means[bear_idx]))
+        if (bull_prob >= bull_threshold and float(geo_growth[bull_idx]) > float(geo_growth[bear_idx]))
         else "BEAR"
     )
 
