@@ -31,51 +31,60 @@ def _compute_fifo_round_trips(trades: List[Dict[str, Any]]) -> List[Dict[str, An
     open_lots: Dict[str, Deque[List[Any]]] = {}
     closed: List[Dict[str, Any]] = []
 
+    def _close_lots(sym: str, qty_in: float, proceeds_per_tok: float, ts: str) -> None:
+        lots = open_lots.setdefault(sym, deque())
+        qty_to_close = qty_in
+        matched_cost_usd = 0.0
+        matched_proceeds_usd = 0.0
+        entry_ts = ts
+        while qty_to_close > 1e-12 and lots:
+            lot = lots[0]
+            take = min(qty_to_close, float(lot[0]))
+            matched_cost_usd += take * float(lot[1])
+            matched_proceeds_usd += take * proceeds_per_tok
+            entry_ts = str(lot[2])
+            lot[0] = float(lot[0]) - take
+            qty_to_close -= take
+            if lot[0] <= 1e-12:
+                lots.popleft()
+        if matched_cost_usd > 0:
+            pnl_usd = matched_proceeds_usd - matched_cost_usd
+            pnl_pct = (pnl_usd / matched_cost_usd) * 100.0
+            closed.append(
+                {
+                    "symbol": sym,
+                    "entry_timestamp": entry_ts,
+                    "exit_timestamp": ts,
+                    "cost_usd": round(matched_cost_usd, 4),
+                    "proceeds_usd": round(matched_proceeds_usd, 4),
+                    "pnl_usd": round(pnl_usd, 4),
+                    "pnl_pct": round(pnl_pct, 3),
+                }
+            )
+
     for tr in trades:
         if tr.get("status") not in FILLED_STATUSES:
             continue
         sym = str(tr.get("symbol", ""))
+        in_sym = str(tr.get("input_symbol", ""))
+        out_sym = str(tr.get("output_symbol", ""))
         side = str(tr.get("side", "")).upper()
         in_ui = float(tr.get("input_ui", 0.0))
         out_ui = float(tr.get("output_ui", 0.0))
+        eff_px = float(tr.get("effective_price_usd", 0.0))
         ts = str(tr.get("timestamp", ""))
 
         if side == "BUY" and out_ui > 0 and in_ui > 0:
             cost_per_token = in_ui / out_ui
             open_lots.setdefault(sym, deque()).append([out_ui, cost_per_token, ts])
         elif side == "SELL" and in_ui > 0 and out_ui > 0:
-            proceeds_per_token = out_ui / in_ui
-            lots = open_lots.setdefault(sym, deque())
-            qty_to_close = in_ui
-            matched_cost_usd = 0.0
-            matched_proceeds_usd = 0.0
-            entry_ts = ts
-
-            while qty_to_close > 1e-12 and lots:
-                lot = lots[0]
-                take = min(qty_to_close, float(lot[0]))
-                matched_cost_usd += take * float(lot[1])
-                matched_proceeds_usd += take * proceeds_per_token
-                entry_ts = str(lot[2])
-                lot[0] = float(lot[0]) - take
-                qty_to_close -= take
-                if lot[0] <= 1e-12:
-                    lots.popleft()
-
-            if matched_cost_usd > 0:
-                pnl_usd = matched_proceeds_usd - matched_cost_usd
-                pnl_pct = (pnl_usd / matched_cost_usd) * 100.0
-                closed.append(
-                    {
-                        "symbol": sym,
-                        "entry_timestamp": entry_ts,
-                        "exit_timestamp": ts,
-                        "cost_usd": round(matched_cost_usd, 4),
-                        "proceeds_usd": round(matched_proceeds_usd, 4),
-                        "pnl_usd": round(pnl_usd, 4),
-                        "pnl_pct": round(pnl_pct, 3),
-                    }
-                )
+            _close_lots(sym, in_ui, out_ui / in_ui, ts)
+        elif side == "ROTATE" and in_ui > 0 and out_ui > 0 and eff_px > 0:
+            notional_usd = out_ui * eff_px
+            if in_sym and in_sym != "USDC":
+                _close_lots(in_sym, in_ui, notional_usd / in_ui, ts)
+            if out_sym and out_sym != "USDC":
+                open_lots.setdefault(out_sym, deque()).append([out_ui, eff_px, ts])
     return closed
 
 
@@ -101,11 +110,13 @@ def _summarize_round_trips(round_trips: List[Dict[str, Any]], all_trades: List[D
     est_fees_usd = 0.0
     for tr in filled:
         fee_bps = float(tr.get("fee_bps", 0))
-        notional = (
-            float(tr.get("input_ui", 0.0))
-            if tr.get("side") == "BUY"
-            else float(tr.get("output_ui", 0.0))
-        )
+        side = str(tr.get("side", "")).upper()
+        if side == "BUY":
+            notional = float(tr.get("input_ui", 0.0))
+        elif side == "ROTATE":
+            notional = float(tr.get("output_ui", 0.0)) * float(tr.get("effective_price_usd", 0.0))
+        else:
+            notional = float(tr.get("output_ui", 0.0))
         est_fees_usd += notional * (fee_bps / 10_000.0)
 
     return {

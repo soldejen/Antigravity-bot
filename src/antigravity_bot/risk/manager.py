@@ -421,7 +421,126 @@ class RiskManager:
             )
             remaining_usdc = max(0.0, remaining_usdc - ui_usdc)
 
+        # Direct 1-swap token-to-token rotation optimization:
+        # Collapse (SELL A -> USDC) + (BUY USDC -> B) into 1 atomic Jupiter swap (A -> B),
+        # saving ~50% on swap fees, gas, and double slippage.
+        if s.direct_swap_rotation_enabled and gas_reserve_ok and sells and buys:
+            sells, buys = self._collapse_to_direct_rotations(sells, buys, snapshot)
+
         return sells, buys, rejected
+
+    def _collapse_to_direct_rotations(
+        self,
+        sells: List[RebalanceOrder],
+        buys: List[RebalanceOrder],
+        snapshot: PortfolioSnapshot,
+    ) -> tuple[List[RebalanceOrder], List[RebalanceOrder]]:
+        """Pair overlapping SELL A and BUY B orders into single direct ROTATE A -> B swaps."""
+        s = self._settings
+        primary_orders: List[RebalanceOrder] = []
+        rem_buys: List[RebalanceOrder] = list(buys)
+        free_usdc = snapshot.balances.get("USDC", 0.0)
+
+        for sell_ord in sells:
+            # Find highest-notional buy of a different token
+            match_idx = next(
+                (i for i, b in enumerate(rem_buys) if b.symbol != sell_ord.symbol),
+                None,
+            )
+            if match_idx is None:
+                primary_orders.append(sell_ord)
+                continue
+
+            buy_ord = rem_buys[match_idx]
+            overlap_usd = min(sell_ord.estimated_usd, buy_ord.estimated_usd)
+            if overlap_usd < s.min_trade_usd:
+                primary_orders.append(sell_ord)
+                continue
+
+            in_spec = ALL_TOKENS[sell_ord.input_symbol]
+            out_spec = ALL_TOKENS[buy_ord.output_symbol]
+            in_price = snapshot.prices_usd.get(sell_ord.input_symbol, 0.0)
+            if in_price <= 0:
+                primary_orders.append(sell_ord)
+                continue
+
+            # Determine input amount for the direct A -> B swap
+            if sell_ord.estimated_usd <= buy_ord.estimated_usd + 1e-6:
+                rot_ui = sell_ord.input_ui_amount
+                rot_raw = sell_ord.input_raw_amount
+                leftover_sell_ui = 0.0
+            else:
+                rot_ui = min(sell_ord.input_ui_amount, buy_ord.estimated_usd / in_price)
+                rot_raw = in_spec.to_raw_amount(rot_ui)
+                rot_ui = in_spec.from_raw_amount(rot_raw)
+                leftover_sell_ui = max(0.0, sell_ord.input_ui_amount - rot_ui)
+
+            if rot_raw <= 0:
+                primary_orders.append(sell_ord)
+                continue
+
+            rot_usd = rot_ui * in_price
+            primary_orders.append(
+                RebalanceOrder(
+                    side="ROTATE",
+                    symbol=out_spec.symbol,
+                    input_symbol=in_spec.symbol,
+                    output_symbol=out_spec.symbol,
+                    input_mint=in_spec.mint,
+                    output_mint=out_spec.mint,
+                    input_ui_amount=rot_ui,
+                    input_raw_amount=rot_raw,
+                    estimated_usd=rot_usd,
+                    reason=f"DIRECT_ROTATE_{in_spec.symbol}_TO_{out_spec.symbol}",
+                )
+            )
+
+            # Handle any remaining sell portion (A -> USDC)
+            leftover_sell_usd = leftover_sell_ui * in_price
+            min_sell_rem = s.min_trade_usd if in_spec.symbol == "SOL" else 1.0
+            if leftover_sell_ui > 0 and leftover_sell_usd >= min_sell_rem:
+                rem_raw = in_spec.to_raw_amount(leftover_sell_ui)
+                if rem_raw > 0:
+                    primary_orders.append(
+                        RebalanceOrder(
+                            side="SELL",
+                            symbol=in_spec.symbol,
+                            input_symbol=in_spec.symbol,
+                            output_symbol="USDC",
+                            input_mint=in_spec.mint,
+                            output_mint=USDC_TOKEN.mint,
+                            input_ui_amount=in_spec.from_raw_amount(rem_raw),
+                            input_raw_amount=rem_raw,
+                            estimated_usd=leftover_sell_usd,
+                            reason=sell_ord.reason,
+                        )
+                    )
+
+            # Handle any remaining buy top-up (USDC -> B) using free USDC only
+            rem_buy_usd = min(max(0.0, buy_ord.estimated_usd - rot_usd), free_usdc)
+            rem_buys.pop(match_idx)
+            if rem_buy_usd >= s.min_trade_usd:
+                rem_buy_raw = USDC_TOKEN.to_raw_amount(rem_buy_usd)
+                if rem_buy_raw > 0:
+                    ui_u = USDC_TOKEN.from_raw_amount(rem_buy_raw)
+                    rem_buys.insert(
+                        match_idx,
+                        RebalanceOrder(
+                            side="BUY",
+                            symbol=buy_ord.symbol,
+                            input_symbol="USDC",
+                            output_symbol=buy_ord.symbol,
+                            input_mint=USDC_TOKEN.mint,
+                            output_mint=buy_ord.output_mint,
+                            input_ui_amount=ui_u,
+                            input_raw_amount=rem_buy_raw,
+                            estimated_usd=ui_u,
+                            reason=buy_ord.reason,
+                        ),
+                    )
+                    free_usdc = max(0.0, free_usdc - ui_u)
+
+        return primary_orders, rem_buys
 
     def _validate_order_invariants(
         self, order: RebalanceOrder, snapshot: PortfolioSnapshot
@@ -440,7 +559,7 @@ class RiskManager:
                     f"(balance={sol_bal:.6f}, sell={order.input_ui_amount:.6f})",
                 )
 
-        if order.side == "BUY" and order.output_symbol not in s.tradeable_symbols:
+        if order.side in ("BUY", "ROTATE") and order.output_symbol not in s.tradeable_symbols:
             return False, f"Output symbol {order.output_symbol} not in allowlisted universe"
 
         return True, "OK"

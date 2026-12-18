@@ -99,3 +99,32 @@ def test_strategy_parks_100pct_usdc_in_bear_regime() -> None:
     assert decision.target_weights["USDC"] == 1.0
     assert decision.portfolio_ann_vol == 0.0
     assert "RISK_OFF" in decision.regime_summary
+
+
+def test_adaptive_sol_base_parks_cushion_in_sol_when_sol_is_bullish() -> None:
+    rng = np.random.default_rng(77)
+    # SOL is in a calm, steady bull trend; JUP is an even stronger but higher-vol runner
+    sol_ret = np.concatenate([rng.normal(-0.006, 0.012, 90), rng.normal(0.005, 0.007, 130)])
+    jup_ret = np.concatenate([rng.normal(-0.010, 0.018, 90), rng.normal(0.014, 0.020, 130)])
+    bear_ret = np.concatenate([rng.normal(0.004, 0.014, 90), rng.normal(-0.010, 0.020, 130)])
+
+    bars = {
+        "SOL": _make_bars_from_returns(sol_ret, 60.0),
+        "JUP": _make_bars_from_returns(jup_ret, 0.25),
+        "RAY": _make_bars_from_returns(bear_ret, 1.20),
+        "BONK": _make_bars_from_returns(bear_ret, 0.000002),
+    }
+
+    settings = BotSettings(
+        dry_run=True,
+        max_positions=1,
+        enabled_symbols="SOL,JUP,RAY,BONK",
+        strategy_profile="balanced",
+        adaptive_sol_base_enabled=True,
+    )
+    decision = RegimeRotationStrategy(settings).evaluate(bars)
+    assert "SOL" in decision.selected_assets
+    assert decision.target_weights["SOL"] > 0.0
+    assert "+SOL_BASE" in decision.regime_summary
+    assert abs(sum(decision.target_weights.values()) - 1.0) < 1e-5
+

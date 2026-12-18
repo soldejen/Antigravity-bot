@@ -191,6 +191,26 @@ class BotSettings(BaseSettings):
         le=0.50,
         description="Minimum weight delta required to rebalance existing holding",
     )
+    direct_swap_rotation_enabled: bool = Field(
+        default=True,
+        description="Use 1 direct Jupiter token-to-token swap (A -> B) instead of A -> USDC -> B when rotating",
+    )
+    adaptive_sol_base_enabled: bool = Field(
+        default=True,
+        description="Park unallocated cushion in SOL (instead of USDC) only when SOL is in a confirmed bull trend",
+    )
+    adaptive_sol_min_bull_prob: float = Field(
+        default=0.60,
+        ge=0.50,
+        le=0.99,
+        description="Minimum SOL HMM bull probability required to use SOL as bull-market base",
+    )
+    adaptive_sol_max_ann_vol: float = Field(
+        default=1.40,
+        gt=0.20,
+        le=5.0,
+        description="Maximum SOL GARCH annualized vol allowed for SOL bull-market base",
+    )
 
     # Quant model parameters (4h bars default)
     bar_interval: Literal["4h", "1h"] = Field(default="4h")

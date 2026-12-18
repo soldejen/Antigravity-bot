@@ -166,6 +166,9 @@ class DryRunBroker(ExecutionBroker):
 
         if order.side == "BUY":
             eff_price = in_ui_filled / max(out_ui_filled, 1e-12)
+        elif order.side == "ROTATE":
+            in_usd_val = in_ui_filled * prices_usd.get(order.input_symbol, 0.0)
+            eff_price = in_usd_val / max(out_ui_filled, 1e-12)
         else:
             eff_price = out_ui_filled / max(in_ui_filled, 1e-12)
 
@@ -265,11 +268,13 @@ class LiveJupiterBroker(ExecutionBroker):
             out_raw = int(exec_resp.get("totalOutputAmount", quote.out_amount))
             in_ui = in_spec.from_raw_amount(in_raw)
             out_ui = out_spec.from_raw_amount(out_raw)
-            eff_price = (
-                in_ui / max(out_ui, 1e-12)
-                if order.side == "BUY"
-                else out_ui / max(in_ui, 1e-12)
-            )
+            if order.side == "BUY":
+                eff_price = in_ui / max(out_ui, 1e-12)
+            elif order.side == "ROTATE":
+                in_usd_val = in_ui * prices_usd.get(order.input_symbol, 0.0)
+                eff_price = in_usd_val / max(out_ui, 1e-12)
+            else:
+                eff_price = out_ui / max(in_ui, 1e-12)
             return ExecutionResult(
                 order=order,
                 executed=True,

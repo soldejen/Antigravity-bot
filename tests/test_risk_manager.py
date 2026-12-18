@@ -140,8 +140,12 @@ def test_low_sol_reserve_blocks_new_buys() -> None:
     assert any("gas_reserve_sol" in r["reason"] for r in eval_res.rejected_orders)
 
 
-def test_sells_ordered_before_buys_on_rotation() -> None:
-    settings = BotSettings(dry_run=True, gas_reserve_sol=0.05)
+def test_sells_ordered_before_buys_when_direct_swap_disabled() -> None:
+    settings = BotSettings(
+        dry_run=True,
+        gas_reserve_sol=0.05,
+        direct_swap_rotation_enabled=False,
+    )
     # Holding 80 JUP ($40) + $5 USDC + 0.05 SOL ($5) -> rotate JUP into RAY
     snap = build_portfolio_snapshot(
         balances={"USDC": 5.0, "SOL": 0.05, "JUP": 80.0, "RAY": 0.0, "BONK": 0.0},
@@ -161,3 +165,58 @@ def test_sells_ordered_before_buys_on_rotation() -> None:
     assert eval_res.approved_orders[1].symbol == "RAY"
     assert eval_res.parametric_var_95_usd > 0.0
     assert eval_res.parametric_es_95_usd > eval_res.parametric_var_95_usd
+
+
+def test_direct_swap_collapses_jup_to_ray_into_one_rotate_order() -> None:
+    settings = BotSettings(
+        dry_run=True,
+        gas_reserve_sol=0.05,
+        direct_swap_rotation_enabled=True,
+    )
+    # Holding 80 JUP ($40) + $5 USDC + 0.05 SOL ($5) -> target 90% RAY ($40.50)
+    snap = build_portfolio_snapshot(
+        balances={"USDC": 5.0, "SOL": 0.05, "JUP": 80.0, "RAY": 0.0, "BONK": 0.0},
+        prices_usd=PRICES,
+        gas_reserve_sol=0.05,
+    )
+    decision = _make_decision({"USDC": 0.1, "SOL": 0.0, "JUP": 0.0, "RAY": 0.9, "BONK": 0.0})
+    eval_res = RiskManager(settings).evaluate_and_plan_orders(
+        snapshot=snap,
+        decision=decision,
+        kill_switch_already_active=False,
+    )
+    # Single direct JUP -> RAY swap (remaining $0.50 USDC delta < $5 min_trade_usd)
+    assert len(eval_res.approved_orders) == 1
+    rot = eval_res.approved_orders[0]
+    assert rot.side == "ROTATE"
+    assert rot.input_symbol == "JUP"
+    assert rot.output_symbol == "RAY"
+    assert abs(rot.input_ui_amount - 80.0) < 1e-6
+
+
+def test_direct_swap_from_sol_still_preserves_gas_reserve() -> None:
+    settings = BotSettings(
+        dry_run=True,
+        gas_reserve_sol=0.05,
+        direct_swap_rotation_enabled=True,
+    )
+    # Holding 0.45 SOL ($45: 0.05 reserved + 0.40 tradeable) + $5 USDC -> rotate to 90% RAY
+    snap = build_portfolio_snapshot(
+        balances={"USDC": 5.0, "SOL": 0.45, "JUP": 0.0, "RAY": 0.0, "BONK": 0.0},
+        prices_usd=PRICES,
+        gas_reserve_sol=0.05,
+    )
+    decision = _make_decision({"USDC": 0.1, "SOL": 0.0, "JUP": 0.0, "RAY": 0.9, "BONK": 0.0})
+    eval_res = RiskManager(settings).evaluate_and_plan_orders(
+        snapshot=snap,
+        decision=decision,
+        kill_switch_already_active=False,
+    )
+    assert len(eval_res.approved_orders) == 1
+    rot = eval_res.approved_orders[0]
+    assert rot.side == "ROTATE"
+    assert rot.input_symbol == "SOL"
+    assert rot.output_symbol == "RAY"
+    assert abs(rot.input_ui_amount - 0.40) < 1e-6
+    assert snap.balances["SOL"] - rot.input_ui_amount >= 0.05 - 1e-9
+

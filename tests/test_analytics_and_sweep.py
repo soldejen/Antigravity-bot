@@ -168,3 +168,52 @@ def test_analytics_computes_fifo_median_gain_loss_win_rate_and_pnl_windows(
     assert ts["median_loss_usd"] == -4.0
     assert ts["median_loss_pct"] == -10.0
     assert ts["profit_factor"] == 2.5
+
+
+def test_fifo_analytics_handles_direct_rotate_swaps(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "rotate_fifo.db")
+    store = StateStore(db_path=db_file)
+    settings = BotSettings(dry_run=True, state_db_path=db_file)
+    prices = {"USDC": 1.0, "SOL": 100.0, "JUP": 0.5, "RAY": 1.0, "BONK": 2e-6, "WIF": 0.20, "TROLL": 0.02}
+    now = datetime.now(timezone.utc)
+    t1 = (now - timedelta(hours=6)).isoformat()
+    t2 = (now - timedelta(hours=3)).isoformat()
+    t3 = (now - timedelta(minutes=10)).isoformat()
+    risk_ok = RiskEvaluation(False, False, None, True, 0.05, 0.5, 0.7, 0.0, [], [])
+
+    # 1. BUY 200 WIF for $40 USDC
+    s1 = build_portfolio_snapshot({"USDC": 5.0, "SOL": 0.05, "WIF": 200.0}, prices, 0.05, t1)
+    ex1 = ExecutionResult(
+        order=RebalanceOrder("BUY", "WIF", "USDC", "WIF", "u", "w", 40.0, 40_000_000, 40.0, "BUY"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=40.0, output_ui_filled=200.0, effective_price_usd=0.20,
+        fee_bps=10, price_impact_pct=0.05, router="metis",
+    )
+    store.record_cycle(CycleReport("r1", t1, True, s1, s1, None, risk_ok, [ex1]))
+
+    # 2. DIRECT ROTATE 200 WIF (now $48) -> 48 RAY ($1.00 each) => closes WIF for +$8 (+20%)
+    s2 = build_portfolio_snapshot({"USDC": 5.0, "SOL": 0.05, "RAY": 48.0}, prices, 0.05, t2)
+    ex2 = ExecutionResult(
+        order=RebalanceOrder("ROTATE", "RAY", "WIF", "RAY", "w", "r", 200.0, 200_000_000, 48.0, "DIRECT_ROTATE_WIF_TO_RAY"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=200.0, output_ui_filled=48.0, effective_price_usd=1.00,
+        fee_bps=10, price_impact_pct=0.05, router="jupiterz",
+    )
+    store.record_cycle(CycleReport("r2", t2, True, s2, s2, None, risk_ok, [ex2]))
+
+    # 3. SELL 48 RAY -> $52.80 USDC => closes RAY for +$4.80 (+10%)
+    s3 = build_portfolio_snapshot({"USDC": 57.80, "SOL": 0.05}, prices, 0.05, t3)
+    ex3 = ExecutionResult(
+        order=RebalanceOrder("SELL", "RAY", "RAY", "USDC", "r", "u", 48.0, 48_000_000, 52.80, "EXIT"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=48.0, output_ui_filled=52.80, effective_price_usd=1.10,
+        fee_bps=10, price_impact_pct=0.05, router="metis",
+    )
+    store.record_cycle(CycleReport("r3", t3, True, s3, s3, None, risk_ok, [ex3]))
+
+    m = compute_dashboard_metrics(store, settings, fetch_live_prices=False)
+    ts = m["trade_stats"]
+    assert ts["closed_round_trips"] == 2
+    assert ts["win_rate_pct"] == 100.0
+    assert abs(ts["realized_pnl_usd"] - 12.8) < 1e-4
+

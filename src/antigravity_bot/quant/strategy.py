@@ -128,6 +128,40 @@ class RegimeRotationStrategy:
             allocated = sum(target_weights[sym] for sym in self._settings.tradeable_symbols)
             target_weights["USDC"] = round(max(0.0, 1.0 - allocated), 6)
 
+        # Regime-adaptive base: when SOL itself is in a confirmed calm uptrend,
+        # park unallocated cushion in SOL instead of idle USDC (up to max_risk_allocation).
+        sol_base_active = False
+        sol_sig = signals.get("SOL")
+        if (
+            self._settings.adaptive_sol_base_enabled
+            and sol_sig is not None
+            and sol_sig.above_macro_ema
+            and sol_sig.hmm.bull_prob >= self._settings.adaptive_sol_min_bull_prob
+            and sol_sig.momentum_24h > 0.0
+            and sol_sig.momentum_72h > 0.0
+            and sol_sig.garch.annualized_vol <= self._settings.adaptive_sol_max_ann_vol
+        ):
+            sol_base_active = True
+            current_risk = sum(
+                target_weights[sym] for sym in self._settings.tradeable_symbols
+            )
+            max_sol_add = max(0.0, self._settings.max_risk_allocation - current_risk)
+            # Respect SOL's vol-targeted cap so total SOL stays risk-managed
+            sol_room = max(
+                0.0,
+                min(sol_sig.vol_target_weight, self._settings.max_single_asset_weight)
+                - target_weights.get("SOL", 0.0),
+            )
+            add_sol = round(min(max_sol_add, sol_room, target_weights["USDC"]), 6)
+            if add_sol >= 0.05:
+                target_weights["SOL"] = round(target_weights.get("SOL", 0.0) + add_sol, 6)
+                allocated = sum(
+                    target_weights[sym] for sym in self._settings.tradeable_symbols
+                )
+                target_weights["USDC"] = round(max(0.0, 1.0 - allocated), 6)
+                if "SOL" not in selected_assets:
+                    selected_assets.append("SOL")
+
         port_ann_vol, lw_shrinkage = self._estimate_portfolio_vol(
             returns_by_symbol, target_weights
         )
@@ -148,8 +182,9 @@ class RegimeRotationStrategy:
                 f"{sym}:{target_weights[sym]:.0%}(P_bull={signals[sym].hmm.bull_prob:.2f},vol={signals[sym].garch.annualized_vol:.0%})"
                 for sym in selected_assets
             )
+            base_tag = "+SOL_BASE" if sol_base_active else ""
             regime_summary = (
-                f"RISK_ON[{self._settings.strategy_profile}] -> {top} | USDC:{target_weights['USDC']:.0%}"
+                f"RISK_ON[{self._settings.strategy_profile}{base_tag}] -> {top} | USDC:{target_weights['USDC']:.0%}"
             )
         else:
             regime_summary = (
