@@ -217,3 +217,48 @@ def test_fifo_analytics_handles_direct_rotate_swaps(tmp_path: Path) -> None:
     assert ts["win_rate_pct"] == 100.0
     assert abs(ts["realized_pnl_usd"] - 12.8) < 1e-4
 
+
+def test_deposit_adjusted_pnl_excludes_external_topup_from_gains(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "deposit_pnl.db")
+    store = StateStore(db_path=db_file)
+    settings = BotSettings(dry_run=True, state_db_path=db_file)
+    prices = {"USDC": 1.0, "SOL": 100.0, "JUP": 0.5, "RAY": 1.0, "BONK": 2e-6, "WIF": 0.20, "TROLL": 0.02}
+    now = datetime.now(timezone.utc)
+    t1 = (now - timedelta(hours=2)).isoformat()
+    t2 = (now - timedelta(minutes=15)).isoformat()
+    risk_ok = RiskEvaluation(False, False, None, True, 0.05, 0.5, 0.7, 0.0, [], [])
+
+    # Cycle 1: Wallet starts at $50 ($45 USDC + 0.05 SOL), buys 40 RAY ($40)
+    s1_before = build_portfolio_snapshot({"USDC": 45.0, "SOL": 0.05}, prices, 0.05, t1)
+    s1_after = build_portfolio_snapshot({"USDC": 5.0, "SOL": 0.05, "RAY": 40.0}, prices, 0.05, t1)
+    buy1 = ExecutionResult(
+        order=RebalanceOrder("BUY", "RAY", "USDC", "RAY", "u", "r", 40.0, 40_000_000, 40.0, "BUY"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=40.0, output_ui_filled=40.0, effective_price_usd=1.0,
+        fee_bps=10, price_impact_pct=0.05, router="metis",
+    )
+    store.record_cycle(CycleReport("d1", t1, True, s1_before, s1_after, None, risk_ok, [buy1]))
+
+    # User deposits +$450 USDC externally before Cycle 2; RAY stays at $1.00; bot buys 425 RAY ($425)
+    # After deposit + buy: USDC = 5 + 450 - 425 = 30, RAY = 40 + 425 = 465, SOL = 0.05 ($5) => $500 total
+    s2_before = build_portfolio_snapshot({"USDC": 455.0, "SOL": 0.05, "RAY": 40.0}, prices, 0.05, t2)
+    s2_after = build_portfolio_snapshot({"USDC": 30.0, "SOL": 0.05, "RAY": 465.0}, prices, 0.05, t2)
+    buy2 = ExecutionResult(
+        order=RebalanceOrder("BUY", "RAY", "USDC", "RAY", "u", "r", 425.0, 425_000_000, 425.0, "BUY"),
+        executed=True, dry_run=True, status="DRY_RUN_FILLED",
+        input_ui_filled=425.0, output_ui_filled=425.0, effective_price_usd=1.0,
+        fee_bps=10, price_impact_pct=0.05, router="metis",
+    )
+    store.record_cycle(CycleReport("d2", t2, True, s2_before, s2_after, None, risk_ok, [buy2]))
+
+    metrics = compute_dashboard_metrics(store, settings, fetch_live_prices=False)
+    assert metrics["portfolio"]["current_equity_usd"] == 500.0
+    assert metrics["portfolio"]["net_external_deposits_usd"] == 450.0
+    assert metrics["portfolio"]["net_invested_capital_usd"] == 500.0
+    # True trading PnL is $0.00 (0.0%), NOT +$450 (+900%)!
+    assert abs(metrics["pnl"]["all_time"]["pnl_usd"]) < 1e-4
+    assert abs(metrics["pnl"]["all_time"]["pnl_pct"]) < 1e-2
+    assert abs(metrics["pnl"]["24h"]["pnl_usd"]) < 1e-4
+    assert abs(metrics["pnl"]["24h"]["pnl_pct"]) < 1e-2
+
+
