@@ -67,6 +67,7 @@ class RegimeRotationStrategy:
         self,
         bars_by_symbol: Dict[str, Sequence[OHLCVBar]],
         timestamp: str | None = None,
+        current_weights: Dict[str, float] | None = None,
     ) -> RotationDecision:
         ts = timestamp or utc_now_iso()
         params = self._effective_params()
@@ -90,6 +91,46 @@ class RegimeRotationStrategy:
             reverse=True,
         )
         winners = eligible[: self._settings.max_positions]
+
+        # Leader-switch buffer (no-trade hysteresis band):
+        # If we already hold a primary risk token (>= 25% deployable weight) that is STILL
+        # eligible (bullish, above EMA, positive momentum), stay in it unless the #1 challenger
+        # beats its score by >= leader_switch_margin (e.g. +25%). Never delays BEAR/USDC exits.
+        held_buffer_applied = False
+        if (
+            current_weights
+            and self._settings.leader_switch_margin > 0.0
+            and winners
+        ):
+            incumbent_candidates = [
+                (sym, float(current_weights.get(sym, 0.0)))
+                for sym in self._settings.tradeable_symbols
+                if float(current_weights.get(sym, 0.0)) >= 0.25
+                and sym in signals
+                and signals[sym].eligible
+            ]
+            if incumbent_candidates:
+                incumbent_sym = max(incumbent_candidates, key=lambda kv: kv[1])[0]
+                incumbent_sig = signals[incumbent_sym]
+                winner_syms = [w.symbol for w in winners]
+                if incumbent_sym not in winner_syms:
+                    challenger_sig = winners[0]
+                    required_score = incumbent_sig.composite_score * (
+                        1.0 + self._settings.leader_switch_margin
+                    )
+                    if challenger_sig.composite_score < required_score:
+                        winners = [incumbent_sig] + [
+                            w for w in winners if w.symbol != incumbent_sym
+                        ][: max(0, self._settings.max_positions - 1)]
+                        held_buffer_applied = True
+                        logger.info(
+                            "Leader-switch buffer: holding %s (score=%.4f) over %s (score=%.4f, need >=%.4f)",
+                            incumbent_sym,
+                            incumbent_sig.composite_score,
+                            challenger_sig.symbol,
+                            challenger_sig.composite_score,
+                            required_score,
+                        )
 
         target_weights: Dict[str, float] = {
             "USDC": 0.0,
@@ -182,9 +223,13 @@ class RegimeRotationStrategy:
                 f"{sym}:{target_weights[sym]:.0%}(P_bull={signals[sym].hmm.bull_prob:.2f},vol={signals[sym].garch.annualized_vol:.0%})"
                 for sym in selected_assets
             )
-            base_tag = "+SOL_BASE" if sol_base_active else ""
+            tags = self._settings.strategy_profile
+            if sol_base_active:
+                tags += "+SOL_BASE"
+            if held_buffer_applied:
+                tags += "+HOLD_BUFFER"
             regime_summary = (
-                f"RISK_ON[{self._settings.strategy_profile}{base_tag}] -> {top} | USDC:{target_weights['USDC']:.0%}"
+                f"RISK_ON[{tags}] -> {top} | USDC:{target_weights['USDC']:.0%}"
             )
         else:
             regime_summary = (

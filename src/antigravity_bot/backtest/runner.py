@@ -92,7 +92,7 @@ def run_walk_forward_backtest(
         decision = None
         if should_eval and not kill_switch_active and snapshot.total_equity_usd > settings.equity_floor_usd:
             window = {sym: aligned[sym][: t + 1] for sym in symbols}
-            decision = strategy.evaluate(window)
+            decision = strategy.evaluate(window, current_weights=snapshot.deployable_weights)
 
         risk_eval = risk_mgr.evaluate_and_plan_orders(
             snapshot=snapshot,

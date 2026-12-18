@@ -211,6 +211,15 @@ class BotSettings(BaseSettings):
         le=5.0,
         description="Maximum SOL GARCH annualized vol allowed for SOL bull-market base",
     )
+    leader_switch_margin: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Minimum score margin (e.g. 0.25 = +25%) a new challenger must beat an "
+            "already-held eligible bull token by before rotating; never delays RISK_OFF exits"
+        ),
+    )
 
     # Quant model parameters (4h bars default)
     bar_interval: Literal["4h", "1h"] = Field(default="4h")

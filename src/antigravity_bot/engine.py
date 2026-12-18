@@ -125,7 +125,11 @@ class BotEngine:
 
         decision = None
         if not ks_active and portfolio_before.total_equity_usd > self._settings.equity_floor_usd:
-            decision = self._strategy.evaluate(bars_by_symbol, timestamp=ts)
+            decision = self._strategy.evaluate(
+                bars_by_symbol,
+                timestamp=ts,
+                current_weights=portfolio_before.deployable_weights,
+            )
             logger.info("Quant decision: %s", decision.regime_summary)
         else:
             logger.warning(
