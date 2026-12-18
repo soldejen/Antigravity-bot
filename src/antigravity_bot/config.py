@@ -272,7 +272,10 @@ class BotSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_safety_rails(self) -> "BotSettings":
-        if self.equity_floor_usd >= self.initial_capital_usd:
+        # Only enforce floor < initial_capital for fresh local dry-run simulations;
+        # live and GCS-persisted wallets routinely grow or receive top-up deposits
+        # above their original initial_capital_usd.
+        if self.dry_run and not self.gcs_state_bucket and self.equity_floor_usd >= self.initial_capital_usd:
             raise ValueError(
                 f"equity_floor_usd ({self.equity_floor_usd}) must be below "
                 f"initial_capital_usd ({self.initial_capital_usd})"

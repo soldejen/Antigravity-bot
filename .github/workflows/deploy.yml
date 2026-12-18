@@ -24,6 +24,11 @@ on:
         required: false
         default: ""
         type: string
+      initial_capital_usd:
+        description: "Optional new INITIAL_CAPITAL_USD (leave blank to preserve current value)"
+        required: false
+        default: ""
+        type: string
       skip_image_build:
         description: "Skip Docker rebuild and reuse latest image (useful for env-only updates)"
         required: false
@@ -127,6 +132,7 @@ jobs:
         if: steps.check_auth.outputs.mode != 'none'
         env:
           NEW_FLOOR: ${{ github.event_name == 'workflow_dispatch' && inputs.equity_floor_usd || '' }}
+          NEW_CAPITAL: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_capital_usd || '' }}
           SKIP_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_image_build || 'false' }}
         run: |
           ARGS=(--region="${GCP_REGION}" --project="${GCP_PROJECT_ID}" --quiet)
@@ -134,12 +140,25 @@ jobs:
             IMAGE_TAG="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}:${GITHUB_SHA}"
             ARGS+=(--image="${IMAGE_TAG}")
           fi
+          ENV_UPDATES=()
           if [[ -n "${NEW_FLOOR}" ]]; then
             if ! [[ "${NEW_FLOOR}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
               echo "Invalid equity_floor_usd: ${NEW_FLOOR}" >&2
               exit 1
             fi
-            ARGS+=(--update-env-vars="EQUITY_FLOOR_USD=${NEW_FLOOR}")
+            ENV_UPDATES+=("EQUITY_FLOOR_USD=${NEW_FLOOR}")
+          fi
+          if [[ -n "${NEW_CAPITAL}" ]]; then
+            if ! [[ "${NEW_CAPITAL}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "Invalid initial_capital_usd: ${NEW_CAPITAL}" >&2
+              exit 1
+            fi
+            ENV_UPDATES+=("INITIAL_CAPITAL_USD=${NEW_CAPITAL}")
+          fi
+          if [[ "${#ENV_UPDATES[@]}" -gt 0 ]]; then
+            IFS=,
+            ARGS+=(--update-env-vars="${ENV_UPDATES[*]}")
+            unset IFS
           fi
           gcloud run jobs update "${JOB_NAME}" "${ARGS[@]}"
 
@@ -147,6 +166,7 @@ jobs:
         if: steps.check_auth.outputs.mode != 'none'
         env:
           NEW_FLOOR: ${{ github.event_name == 'workflow_dispatch' && inputs.equity_floor_usd || '' }}
+          NEW_CAPITAL: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_capital_usd || '' }}
           SKIP_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_image_build || 'false' }}
         run: |
           ARGS=(--region="${GCP_REGION}" --project="${GCP_PROJECT_ID}" --quiet)
@@ -154,8 +174,17 @@ jobs:
             IMAGE_TAG="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}:${GITHUB_SHA}"
             ARGS+=(--image="${IMAGE_TAG}")
           fi
+          ENV_UPDATES=()
           if [[ -n "${NEW_FLOOR}" ]]; then
-            ARGS+=(--update-env-vars="EQUITY_FLOOR_USD=${NEW_FLOOR}")
+            ENV_UPDATES+=("EQUITY_FLOOR_USD=${NEW_FLOOR}")
+          fi
+          if [[ -n "${NEW_CAPITAL}" ]]; then
+            ENV_UPDATES+=("INITIAL_CAPITAL_USD=${NEW_CAPITAL}")
+          fi
+          if [[ "${#ENV_UPDATES[@]}" -gt 0 ]]; then
+            IFS=,
+            ARGS+=(--update-env-vars="${ENV_UPDATES[*]}")
+            unset IFS
           fi
           gcloud run services update "${DASHBOARD_SERVICE}" "${ARGS[@]}"
 
