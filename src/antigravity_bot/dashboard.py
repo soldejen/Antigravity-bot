@@ -88,7 +88,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   /* Interactive Chart */
   .chart-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
   .chart-readout { font-size: 0.86rem; background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-  .range-btns { display: flex; gap: 6px; }
+  .range-btns { display: flex; gap: 6px; flex-wrap: wrap; }
   .chart-stage { position: relative; width: 100%; touch-action: none; user-select: none; cursor: crosshair; }
   .chart-stage svg { width: 100%; height: 210px; display: block; }
 
@@ -184,6 +184,10 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="muted">Hover or drag across the chart to inspect balance at any point in time</div>
       </div>
       <div class="range-btns" id="range-btns">
+        <button class="btn" data-hours="0.25">15m</button>
+        <button class="btn" data-hours="1">1h</button>
+        <button class="btn" data-hours="4">4h</button>
+        <button class="btn" data-hours="12">12h</button>
         <button class="btn" data-hours="24">24h</button>
         <button class="btn" data-hours="168">7d</button>
         <button class="btn" data-hours="720">30d</button>
@@ -347,6 +351,8 @@ function renderInteractiveChart(d) {
       timestamp: d.generated_at,
       equity_usd: d.portfolio.current_equity_usd,
       total_wealth_usd: d.portfolio.total_wealth_usd,
+      net_deposits_usd: d.portfolio.net_external_deposits_usd || 0,
+      twr_pct: (d.pnl && d.pnl.all_time) ? d.pnl.all_time.pnl_pct : 0,
       regime_summary: d.portfolio.regime_summary + " (Live)",
     });
   }
@@ -354,7 +360,7 @@ function renderInteractiveChart(d) {
   if (selectedHours > 0 && pts.length > 1) {
     const cutoff = Date.now() - selectedHours * 3600 * 1000;
     const filtered = pts.filter(p => new Date(p.timestamp).getTime() >= cutoff);
-    if (filtered.length >= 2) pts = filtered;
+    pts = filtered.length >= 2 ? filtered : pts.slice(-2);
   }
 
   if (pts.length < 2) {
@@ -365,11 +371,12 @@ function renderInteractiveChart(d) {
 
   const vals = pts.map(p => Number(p.total_wealth_usd));
   const floor = Number(d.config.equity_floor_usd || 40);
-  const minVal = Math.min(...vals, floor);
+  const isShortZoom = selectedHours > 0 && selectedHours <= 12;
+  const minVal = isShortZoom ? Math.min(...vals) : Math.min(...vals, floor);
   const maxVal = Math.max(...vals, vals[0]);
-  const padY = Math.max((maxVal - minVal) * 0.14, 0.5);
+  const padY = Math.max((maxVal - minVal) * (isShortZoom ? 0.18 : 0.14), isShortZoom ? 0.25 : 0.5);
   const yMin = minVal - padY, yMax = maxVal + padY;
-  const W = 880, H = 210, padL = 52, padR = 16, padT = 16, padB = 26;
+  const W = 880, H = 210, padL = 58, padR = 16, padT = 16, padB = 26;
   const innerW = W - padL - padR, innerH = H - padT - padB;
 
   const xAt = i => padL + (i / (pts.length - 1)) * innerW;
@@ -377,9 +384,17 @@ function renderInteractiveChart(d) {
 
   const lineCoords = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ");
   const areaCoords = `${xAt(0).toFixed(1)},${(H - padB).toFixed(1)} ${lineCoords} ${xAt(pts.length - 1).toFixed(1)},${(H - padB).toFixed(1)}`;
-  const isUp = vals[vals.length - 1] >= vals[0];
+  const startDep = Number(pts[0].net_deposits_usd || 0);
+  const endDep = Number(pts[pts.length - 1].net_deposits_usd || 0);
+  const netGain = (vals[vals.length - 1] - vals[0]) - (endDep - startDep);
+  const isUp = netGain >= 0;
   const stroke = isUp ? "#22c55e" : "#ef4444";
   const floorY = yAt(floor);
+  const showFloorLine = floor >= yMin && floor <= yMax;
+  const floorSvg = showFloorLine
+    ? `<line x1="${padL}" y1="${floorY.toFixed(1)}" x2="${W - padR}" y2="${floorY.toFixed(1)}" stroke="#f59e0b" stroke-opacity="0.55" stroke-dasharray="5 5" />
+       <text x="${W - padR - 2}" y="${(floorY - 4).toFixed(1)}" text-anchor="end" fill="#f59e0b" font-size="10">Kill Switch $${floor}</text>`
+    : "";
 
   const ticks = [yMax, (yMax + yMin) / 2, yMin];
   const gridSvg = ticks.map(t => {
@@ -397,8 +412,7 @@ function renderInteractiveChart(d) {
         </linearGradient>
       </defs>
       ${gridSvg}
-      <line x1="${padL}" y1="${floorY.toFixed(1)}" x2="${W - padR}" y2="${floorY.toFixed(1)}" stroke="#f59e0b" stroke-opacity="0.55" stroke-dasharray="5 5" />
-      <text x="${W - padR - 2}" y="${(floorY - 4).toFixed(1)}" text-anchor="end" fill="#f59e0b" font-size="10">Kill Switch $${floor}</text>
+      ${floorSvg}
       <polygon points="${areaCoords}" fill="url(#eqGrad)" />
       <polyline fill="none" stroke="${stroke}" stroke-width="2.6" points="${lineCoords}" />
       <line id="scrub-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="3 3" visibility="hidden" />
@@ -415,8 +429,13 @@ function renderInteractiveChart(d) {
   function showPoint(idx) {
     const p = pts[idx];
     const v = vals[idx];
-    const delta = v - vals[0];
-    const deltaPct = vals[0] > 0 ? (delta / vals[0]) * 100 : 0;
+    const depDelta = Number(p.net_deposits_usd || 0) - startDep;
+    const delta = (v - vals[0]) - depDelta;
+    const nav0 = 1 + Number(pts[0].twr_pct || 0) / 100;
+    const navI = 1 + Number(p.twr_pct || 0) / 100;
+    const deltaPct = (p.twr_pct != null && pts[0].twr_pct != null && nav0 > 0)
+      ? ((navI / nav0) - 1) * 100
+      : (vals[0] > 0 ? (delta / vals[0]) * 100 : 0);
     const cx = xAt(idx), cy = yAt(v);
     scrubLine.setAttribute("x1", cx.toFixed(1));
     scrubLine.setAttribute("x2", cx.toFixed(1));
